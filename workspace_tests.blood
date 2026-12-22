@@ -1,0 +1,13 @@
+namespace mcp
+
+test "testcontainers resolves from the parent workspace" {
+    provide { std.sys.Host, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        let spec = testcontainers.Spec { image: "alpine:3.20", cmd: ["echo", "hi"] }
+        let logs = testcontainers.with_container(spec) { c =>
+            let _ = c.wait(60_000)?
+            c.logs()?
+        }?
+        assert logs.stdout == "hi\n"
+    }
+}
