@@ -69,7 +69,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "readme: a derived service's operations are tools" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\",\"excited\":true}}}")
@@ -81,7 +81,7 @@ test "readme: a derived service's operations are tools" {
 }
 
 test "readme: the greeter answers over stdio" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\"}}}")
         mcp.serve_stdio(greeter(), 4)
@@ -139,5 +139,106 @@ test "readme: the greeter serves Streamable HTTP" {
         }
         assert reply.starts_with("HTTP/1.1 200 OK")
         assert reply.contains("\"serverInfo\":{\"name\":\"greeter\",\"version\":\"1.0.0\"}")
+    }
+}
+
+priv layer ConfirmTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "confirm", description: .Some("Asks before acting") }] }
+    fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        let answer = mcp.elicit(ctx, "Go ahead?", "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")?
+        mcp.CallToolResult.text("action: ${answer.action}")
+    }
+}
+
+const MODERN_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{}}}"
+
+priv fn modern_call(server: mcp.Server, text: str) -> std.json.Value needs { mcp.Features } fails { mcp.RpcError, std.json.Bad, NotFound } {
+    let msg = mcp.parse(text)?
+    let meta = mcp.request_meta(msg)?
+    let stream = mcp.Sessions.open_stream("", .Detached)
+    let reply = mcp.handle_modern(server, stream, msg, meta)
+    mcp.Sessions.drop_stream(stream)
+    std.json.Value.parse(reply.body)?.get("result")?
+}
+
+test "readme: on 2026-07-28 elicit becomes an InputRequiredResult and the retry gets the answer" {
+    provide { std.sys.Host, mcp.Sessions.Memory, ConfirmTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let first = modern_call(greeter(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm\",${MODERN_META}}}")?
+        assert first.get("resultType")?.as_str() == .Some("input_required")
+        assert first.get("inputRequests")?.get("elicitation")?.get("method")?.as_str() == .Some("elicitation/create")
+        let retry = modern_call(greeter(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm\",\"inputResponses\":{\"elicitation\":{\"action\":\"accept\",\"content\":{\"ok\":true}}},${MODERN_META}}}")?
+        assert retry.get("content")?.at(0)?.get("text")?.as_str() == .Some("action: accept")
+    }
+}
+
+priv layer ReportTools: mcp.Tools needs { std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> {
+        [mcp.Tool {
+            name: "report",
+            description: .Some("Builds a long report"),
+            execution: .Some(mcp.ToolExecution { task_support: "optional" }),
+        }]
+    }
+    fn call(_ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        std.sys.Clock.sleep(std.time.millis(10))
+        mcp.CallToolResult.text("report ready")
+    }
+}
+
+test "readme: a task-supporting tool runs as a task and tasks/get has its result" {
+    provide { std.sys.Host, mcp.Sessions.Memory, ReportTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let server = mcp.Server { info: mcp.Implementation { name: "reports", version: "1.0.0" }, tasks: true }
+        let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}"
+        let msg = mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report\",${meta}}}")?
+        let stream = mcp.Sessions.open_stream("", .Detached)
+        let reply = mcp.handle_modern(server, stream, msg, mcp.request_meta(msg)?)
+        let task = mcp.Sessions.stream_task(stream)
+        mcp.Sessions.drop_stream(stream)
+        assert reply.status == 0
+        let got = modern_call(server, "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tasks/get\",\"params\":{\"taskId\":${std.json.encode(task)},${meta}}}")?
+        assert got.get("status")?.as_str() == .Some("completed")
+        assert got.get("result")?.get("content")?.at(0)?.get("text")?.as_str() == .Some("report ready")
+    }
+}
+
+test "readme: a server publishes skills" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let skill = mcp.skill("skill://git-workflow", [
+            mcp.SkillFile.text("SKILL.md", "---\nname: git-workflow\ndescription: Follow this team's Git conventions\n---\n\nBranch from main.\n"),
+        ])?
+        let server = mcp.Server { info: mcp.Implementation { name: "docs", version: "1.0.0" }, skills: [skill] }
+        let listed = mcp.handle(server, "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"skills/list\"}")?)
+        assert listed.contains("\"uri\":\"skill://git-workflow/SKILL.md\",\"frontmatter\":{\"name\":\"git-workflow\",\"description\":\"Follow this team's Git conventions\"}")
+        let read = mcp.handle(server, "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"skill://git-workflow/SKILL.md\"}}")?)
+        assert read.contains("Branch from main.")
+    }
+}
+
+/// The README's client: lists the tools and calls `greet`.
+priv fn greet_over(url: str, preferred: str) -> (str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: url.clone(), preferred: preferred.clone() })?
+    defer c.close()
+    let names = c.list_tools()?.map { t => t.name.clone() }
+    let result = c.call_tool("greet", std.json.Value.parse("{\"name\":\"Blood\"}") ?? std.json.Value.Null)?
+    (std.text.join(names, ","), mcp.content_text(result))
+}
+
+test "readme: the client talks to the greeter on either revision" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://localhost:${port}/mcp"
+        let r = scope {
+            let server = fork { mcp.serve_http(greeter(), mcp.HttpConfig {}, listener) }
+            let r = provide { mcp.InputHandler.None, http.TlsNone, http.DnsLookup } {
+                try { (greet_over(url, mcp.MODERN_VERSION)?, greet_over(url, "2025-11-25")?) }
+            }
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        let .Ok((modern, legacy)) = r else { return assert false }
+        assert modern == ("greet", "Hello, Blood!")
+        assert legacy == ("greet", "Hello, Blood!")
     }
 }

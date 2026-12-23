@@ -11,7 +11,8 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
         return req.keep_alive
     }
     if msg.kind is .Notification {
-        mcp.notified("", msg.method, msg.params)
+        // On 2026-07-28 HTTP a client cancels by closing the connection, and with no session
+        // a `notifications/cancelled` can't say whose request it means, so it's ignored.
         write_response(fd, 202, "", "", "")
         return req.keep_alive
     }

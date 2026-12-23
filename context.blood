@@ -100,8 +100,11 @@ pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs
     mcp.elicited(answer)
 }
 
-/// Whether the client cancelled the request (`notifications/cancelled`). A long handler can
-/// check it and stop early; the server sends no response for a cancelled request either way.
+/// Whether the client cancelled the request. A long handler can check it and stop early; the
+/// server sends no response for a cancelled request either way.
+///
+/// A task is cancelled by `tasks/cancel`. Otherwise, on 2025-11-25 and on stdio the client
+/// sends `notifications/cancelled`; on 2026-07-28 Streamable HTTP it closes the connection.
 pub fn mcp.cancelled(ctx: mcp.Ctx) -> bool needs { mcp.Sessions } {
     if !ctx.task_id.is_empty() {
         return match mcp.Sessions.task_get(ctx.task_id) {
@@ -109,6 +112,7 @@ pub fn mcp.cancelled(ctx: mcp.Ctx) -> bool needs { mcp.Sessions } {
             .None => true,
         }
     }
+    if ctx.modern && ctx.stream > 0 && mcp.Sessions.peer_gone(ctx.stream) { return true }
     mcp.Sessions.is_cancelled(ctx.session, ctx.request_id)
 }
 

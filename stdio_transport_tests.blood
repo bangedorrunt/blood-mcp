@@ -6,7 +6,7 @@ priv fn stdout_lines() -> Vec<str> needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "stdio answers each line, and parse errors with a null id" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n")
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n")
         std.sys.Stdio.CaptureControl.feed_text("not json\n")
@@ -22,7 +22,7 @@ test "stdio answers each line, and parse errors with a null id" {
 }
 
 test "stdio carries a server-to-client request and its answer" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{\"sampling\":{}},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}\n")
         std.sys.Stdio.CaptureControl.feed_text("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_sampling\",\"arguments\":{\"prompt\":\"hi\"}}}\n")
         // The server's first request on the session gets id 1.

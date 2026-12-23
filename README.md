@@ -1,16 +1,27 @@
 # blood-mcp
 
-A [Model Context Protocol](https://modelcontextprotocol.io) server library for
+A [Model Context Protocol](https://modelcontextprotocol.io) server and client library for
 [Blood](https://github.com/anomalyco/blood). It implements the
-[2025-11-25 revision](https://modelcontextprotocol.io/specification/2025-11-25) over stdio and
-Streamable HTTP.
+[2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25) and
+[2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) revisions, over stdio
+and Streamable HTTP, and the Tasks and Skills extensions.
 
 > Blood is pre-alpha, and so is this library.
 
-The official MCP conformance kit (`@modelcontextprotocol/conformance` 0.1.16) passes every
-2025-11-25 server scenario: 39 checks, plus the 3 in `server-sse-polling`, with no expected
-failures. The official Python SDK client (`mcp` 1.30.0) also works against it. Both run inside
-`blood test`; see [Testing](#testing).
+One server answers both revisions on the same endpoint, and the client negotiates whichever
+the server speaks. What the official conformance kit (`@modelcontextprotocol/conformance`)
+says, with no expected failures:
+
+| Kit | Graded | Result |
+|---|---|---|
+| 0.1.16 | Every 2025-11-25 server scenario, then `server-sse-polling` | All pass |
+| 0.2.0-alpha.12 | `--requirements 2026-07-28` (every scenario the revision requires) | All pass |
+| 0.2.0-alpha.12 | The Tasks scenarios (`tasks-*`) on 2026-07-28 | All pass |
+| 0.2.0-alpha.12 | The Skills server scenarios (`sep-2640-skills-*`) on both revisions | All pass |
+| 0.2.0-alpha.12 | The client scenarios on both revisions, Skills included, authorization aside | All pass |
+
+The official Python SDK client (`mcp` 1.30.0) also works against the server. All of this runs
+inside `blood test`; see [Testing](#testing).
 
 ## A server
 
@@ -126,18 +137,27 @@ mcp.serve_http(server, mcp.HttpConfig {}, listener)
 ```
 
 `serve_http` runs until its task scope is cancelled. It serves `config.workers` connections at
-a time (default 16), and each open SSE stream holds one. How it answers:
+a time (default 16), and each open SSE stream holds one. Notifications and client responses
+get `202 Accepted`. Otherwise, on 2025-11-25:
 
 - A `tools/call`, `prompts/get` or `resources/read` gets an SSE stream. The stream starts with
   a priming event (an id and a `retry`), carries the handler's messages, and ends with the
   response. Other requests get a JSON response.
-- Notifications and client responses get `202 Accepted`.
 - `initialize` creates a session and returns its id in `Mcp-Session-Id`. Later requests
   without a session id get `400`, and an unknown session gets `404`.
 - `GET` opens the session's standalone SSE stream. With `Last-Event-ID`, it resumes a stream
   instead and replays what the client missed.
 - `DELETE` ends the session.
 - An unsupported `MCP-Protocol-Version` gets `400`.
+
+On 2026-07-28:
+
+- A request gets a JSON response, unless it's a `tools/call`, `prompts/get` or
+  `resources/read` that asked for progress (a `progressToken`) or log messages (a log level in
+  its `_meta`). Those get an SSE stream without event ids, ending with the response.
+- `subscriptions/listen` gets an SSE stream that stays open until the client closes it.
+- A header that doesn't match the body, or an unsupported version, gets `400`; an unknown
+  method gets `404`.
 
 | `HttpConfig` field | Default | Meaning |
 |---|---|---|
@@ -164,9 +184,11 @@ then `needs { mcp.Sessions }` (and `std.sys.Clock` for the ones that wait).
 | `mcp.elicit(ctx, message, schema)` | `elicitation/create`, then waits for `mcp.Elicited { action, content }` |
 | `mcp.request(ctx, method, params, timeout_ms)` | Any request to the client, then waits for its result |
 | `mcp.close_connection(ctx)` | Closes the HTTP connection without ending the stream (SEP-1699). The client reconnects with `Last-Event-ID`. |
-| `mcp.resource_updated(uri)` | `notifications/resources/updated` to subscribed sessions' standalone streams |
+| `mcp.resource_updated(uri)` | `notifications/resources/updated` to subscribed 2025-11-25 sessions and 2026-07-28 listen streams |
+| `mcp.cancelled(ctx)` | Nothing: answers whether the client cancelled the request (see [Cancellation](#cancellation)) |
 
-`sample_text` and `elicit` fail with `ToolError` when the client didn't declare the capability.
+On 2025-11-25, `sample_text` and `elicit` fail with `ToolError` when the client didn't declare
+the capability. On 2026-07-28 they become multi-round input; see [2026-07-28](#2026-07-28).
 
 ```blood
 priv layer SlowTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
@@ -199,14 +221,145 @@ priv layer Docs: mcp.Resources {
 
 `mcp.Prompts` has `list` and `get(ctx, name, args)`, which returns `mcp.GetPromptResult`.
 `mcp.Completions` has `complete(req)`, which returns `mcp.Completion`. The conformance fixtures
-in `conformance_fixtures_tests.blood` implement all four services.
+in `conformance_fixtures.blood` implement all four services, the Tasks tools and two
+skills. `blood build mcp.conformance.main` builds them into a server on `$PORT`.
+
+## 2026-07-28
+
+The server tells the revisions apart per request: a 2026-07-28 request carries
+`io.modelcontextprotocol/protocolVersion` in its `_meta` (and the `MCP-Protocol-Version`
+header over HTTP). Handlers don't need to know which one they're serving.
+
+- **Discovery:** `server/discover` answers the supported versions, the capabilities and
+  `instructions`. There's no `initialize` and no session.
+- **Headers:** an HTTP request's `Mcp-Method` and `Mcp-Name` headers must match its body, and
+  so must any `Mcp-Param-*` header a tool's `x-mcp-header` annotations ask for. A mismatch is
+  `400` with `-32020`.
+- **Caching hints:** list and read results carry `ttlMs` and `cacheScope`, from
+  `mcp.Server.ttl_ms` (default `0`) and `cache_scope` (default `"private"`).
+- **Notifications:** `subscriptions/listen` opens a stream of the list changes and resource
+  updates the client opts in to. `mcp.notify_change(.ToolsList)` (or `.PromptsList`,
+  `.ResourcesList`, `.Resource(uri)`) reaches those streams and 2025-11-25 sessions alike.
+- **Input from the client:** the server can't send requests, so input is a multi-round
+  request (SEP-2322). `mcp.elicit`, `mcp.sample_text` and `mcp.ask` stop the handler when the
+  client hasn't answered yet, and the client gets an `InputRequiredResult` listing what to
+  answer. The client retries with `inputResponses`, and the handler runs again from the start,
+  this time getting its answer. On 2025-11-25 the same calls send a request on the call's
+  stream and wait.
+
+```blood
+priv layer ConfirmTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "confirm", description: .Some("Asks before acting") }] }
+    fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        let answer = mcp.elicit(ctx, "Go ahead?", "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")?
+        mcp.CallToolResult.text("action: ${answer.action}")
+    }
+}
+```
+
+Because the handler runs again on each round, anything it did before asking happens again.
+`mcp.ask_all(ctx, requests, state)` asks for several inputs at once and sets the
+`requestState` the client carries to the next round, readable there as `ctx.request_state`.
+The server signs it with a per-process key, so a client can't forge it. A request for input
+the client didn't declare a capability for fails `-32021`.
+
+## Tasks
+
+With `mcp.Server.tasks: true`, a tool whose `execution.taskSupport` is `optional` or
+`required` runs as a task for a 2026-07-28 client that declares the
+`io.modelcontextprotocol/tasks` extension. The client gets a `CreateTaskResult` at once and
+polls with `tasks/get`. The handler keeps running and doesn't change:
+
+```blood
+priv layer ReportTools: mcp.Tools needs { std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> {
+        [mcp.Tool {
+            name: "report",
+            description: .Some("Builds a long report"),
+            execution: .Some(mcp.ToolExecution { task_support: "optional" }),
+        }]
+    }
+    fn call(_ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        std.sys.Clock.sleep(std.time.millis(10))
+        mcp.CallToolResult.text("report ready")
+    }
+}
+```
+
+- Input a task's handler asks for (`mcp.elicit`, `mcp.ask`) shows on `tasks/get` as
+  `input_required`, and the handler waits for the client's `tasks/update`.
+- `tasks/cancel` cancels the task; the handler sees `mcp.cancelled(ctx)`.
+- A finished task stays readable for `task_ttl_ms` (default 10 minutes), and `tasks/get`
+  suggests polling every `task_poll_ms` (default 500).
+- A `required` tool fails `-32021` for a client without the extension.
+- A tool named in `deferred_task_tools` doesn't start as a task. It can gather input through
+  multi-round requests first, then call `mcp.start_task(ctx)` to answer with the task and
+  continue in it.
+- `subscriptions/listen` with `taskIds` streams `notifications/tasks` for those tasks.
+
+## Skills
+
+The Skills extension (SEP-2640) publishes [Agent Skills](https://agentskills.io) as resources:
+each file of a skill is a `skill://` resource. Build a skill with `mcp.skill` and put it in
+`mcp.Server.skills`:
+
+```blood
+let skill = mcp.skill("skill://git-workflow", [
+    mcp.SkillFile.text("SKILL.md", "---\nname: git-workflow\ndescription: Follow this team's Git conventions\n---\n\nBranch from main.\n"),
+])?
+let server = mcp.Server { info: mcp.Implementation { name: "docs", version: "1.0.0" }, skills: [skill] }
+```
+
+`mcp.skill` parses the `SKILL.md` frontmatter as YAML and checks the skill: its name, its
+description, that the URI's last segment is the name, and the per-skill limits (512 files,
+16 MiB). It fails `mcp.SkillError` otherwise. `mcp.load_skills("skills", "skill://")` loads
+every directory under `skills` that holds a `SKILL.md`, nested ones included.
+
+The server then declares the extension with `directoryRead: true`, lists every skill file in
+`resources/list`, serves them from `resources/read` (text, or base64 for binary files), and
+answers `skills/list`, `skills/get` and `resources/directory/read`. Entries carry each file's
+SHA-256 digest and size. This works on both revisions.
+
+## A client
+
+`mcp.Client.connect` negotiates 2026-07-28 with `server/discover`, and falls back to
+`initialize` and a session when the server doesn't speak it. Set `preferred: "2025-11-25"` to
+skip discovery.
+
+```blood
+let c = mcp.Client.connect(mcp.ClientConfig { url: url.clone(), preferred: preferred.clone() })?
+defer c.close()
+let names = c.list_tools()?.map { t => t.name.clone() }
+let result = c.call_tool("greet", std.json.Value.parse("{\"name\":\"Blood\"}") ?? std.json.Value.Null)?
+```
+
+The client `needs { mcp.ClientIo }`: `std.sys.Host`, `std.tasks.Tasks`, an `mcp.InputHandler`,
+`http.DnsLookup`, and `http.TlsNone` (or `http.tls.Live` for `https://`).
+
+- **Lists** (`list_tools`, `list_resources`, `list_prompts`, `list_resource_templates`) follow
+  `nextCursor` across pages. A tool whose `inputSchema` isn't an object, or whose
+  `x-mcp-header` annotations are invalid, is left out with a warning on standard error.
+- **Calls:** `call_tool`, `read_resource`, `get_prompt`, `complete`, `ping`, and `request` for
+  any other method. On 2026-07-28 the client sends `Mcp-Method`, `Mcp-Name` and the
+  `Mcp-Param-*` headers a tool's annotations ask for.
+- **Input:** `mcp.InputHandler.answer(method, params)` answers elicitation, sampling and roots
+  requests. Declare `elicitation`, `sampling` and `roots` in `ClientConfig.capabilities` only
+  when the handler answers them. On 2026-07-28 the client answers each `InputRequiredResult`
+  and retries, up to `max_rounds` (default 8). On 2025-11-25 it answers requests on the call's
+  stream and on the session's standalone stream.
+- **Skills:** `list_skills`, `get_skill`, `load_skill(entry)`, `read_skill_file(entry, uri)`
+  and `read_directory(uri)`. Loading reads only the `SKILL.md`, and reading checks each file's
+  size and digest against the entry, and a `SKILL.md`'s frontmatter too. A mismatch, or a file
+  the entry doesn't list, fails `ClientError.Verification`, and the content must not be used.
+- **Failures:** `mcp.ClientError` is `Transport`, `Rpc { code, message, data }`, `Protocol` or
+  `Verification`.
 
 ## stdio
 
 `mcp.serve_stdio(server, workers)` reads one message per line from standard input until it
-ends. Requests run on up to `workers` tasks, so a handler waiting on the client (for sampling,
-say) doesn't stop the server from reading the reply. Nothing else may write to standard
-output; log to standard error.
+ends, on either revision. Requests run on up to `workers` tasks, so a handler waiting on the
+client (for sampling, say) doesn't stop the server from reading the reply. Nothing else may
+write to standard output; log to standard error.
 
 ## Limitations
 
@@ -214,7 +367,8 @@ output; log to standard error.
 
 - **Every open stream holds a worker.** A `tools/call`, `prompts/get` or `resources/read`
   holds its connection's worker until the handler returns. So does a standalone `GET` stream
-  for as long as the client keeps it open, and a resumed stream until it ends. With the default
+  or a `subscriptions/listen` stream for as long as the client keeps it open, and a resumed
+  stream until it ends. With the default
   `workers: 16`, 16 slow tool calls or open `GET` streams stop the server from accepting new
   connections, which then wait in the listen backlog. Raise `HttpConfig.workers` for servers
   with long calls or many listening clients.
@@ -227,9 +381,9 @@ output; log to standard error.
     streams behind until the server stops.
 - **A standalone stream can't be resumed.** It's dropped when its connection closes. A
   `Last-Event-ID` naming it gets `404`, and what was sent while no client listened is lost.
-- **No standalone stream means no notification.** A message that isn't part of a request,
-  such as `mcp.resource_updated`, goes only to the session's standalone stream. When none is
-  open, the message is dropped.
+- **No stream means no notification.** A message that isn't part of a request, such as
+  `mcp.resource_updated`, goes only to 2025-11-25 standalone streams and 2026-07-28 listen
+  streams. When none is open, the message is dropped.
 - **Waiting is polling.** A resumed stream checks for new messages every 10 ms. A handler
   waiting on the client (`mcp.request`, `mcp.sample_text`, `mcp.elicit`) checks for the reply
   every 5 ms.
@@ -241,25 +395,31 @@ output; log to standard error.
 
 ### Cancellation
 
-- **`notifications/cancelled` is ignored.** The handler runs to the end, and its response is
-  still sent. The spec says a receiver SHOULD NOT respond to a cancelled request.
-- **A request to the client doesn't stop early.** `mcp.request`, `mcp.sample_text` and
-  `mcp.elicit` wait for their full timeout (60 s by default) even when the client has gone
-  away or cancelled the request.
-- **A dropped connection doesn't cancel.** This follows the spec: disconnection isn't
-  cancellation. The handler finishes, and its messages wait for a resume.
+- **A handler stops only if it checks.** A cancelled request gets no response, but its
+  handler runs to the end unless it calls `mcp.cancelled(ctx)`. `mcp.request`,
+  `mcp.sample_text` and `mcp.elicit` check while they wait on a 2025-11-25 client.
+- **How a client cancels depends on the transport.** On 2025-11-25 and on stdio it sends
+  `notifications/cancelled`. On 2026-07-28 Streamable HTTP it closes the connection, as the
+  spec says, and a `notifications/cancelled` there is ignored: with no session, it can't say
+  whose request it means. A client that half-closes its connection while it waits for the
+  answer reads as having cancelled.
+- **A dropped 2025-11-25 connection doesn't cancel.** This follows that revision's spec:
+  disconnection isn't cancellation. The handler finishes, and its messages wait for a resume.
+- **A request to a client that went away waits.** `mcp.request` waits for its full timeout
+  (60 s by default) when the client vanished without cancelling.
 - **Stopping the server isn't immediate.** Cancelling the task scope of `serve_http` stops
   accepting connections and ends idle and streaming connections within about a second. A
   handler that's running continues until it next sleeps, waits on a socket or returns.
 
 ## Not yet
 
-- The 2026-07-28 revision (`server/discover`, stateless requests, multi-round tool calls).
-- A client.
-- Authorization.
-- The Tasks, Events and Skills extensions.
-- `listChanged` notifications and pagination: lists are returned whole.
+- Authorization, on either side. The kit's `auth/*` client scenarios aren't run.
+- The Events extension and MCP Apps.
+- Pagination on the server: lists, `skills/list` and directory reads return one page.
+- Skills whose content is generated (`"resources": "dynamic"`) on the server. The client
+  accepts them, with nothing to verify.
 - Derived resources and prompts: their layers are written by hand.
+- On the client: stdio, `subscriptions/listen`, and calling tools as tasks.
 
 ## Testing
 
@@ -271,15 +431,28 @@ blood check && blood lint
 | File | Covers |
 |---|---|
 | `dispatch_tests.blood` | Parsing, every method, errors, logging levels, progress, a server-to-client request round trip |
+| `modern_tests.blood` | 2026-07-28: era detection, `_meta`, discovery, caching hints, multi-round input, signed state, headers, `subscriptions/listen`, tasks |
 | `derive_tools_tests.blood` | `@derive(mcp.ToolService)`: schemas, argument decoding, results, failures, `mcp.Ctx` |
-| `http_transport_tests.blood` | Status codes and headers over a real socket |
+| `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `load_skills` |
+| `http_transport_tests.blood` | Status codes and headers over a real socket, and cancelling by closing the connection |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
+| `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
 | `readme_tests.blood` | The examples in this README |
-| `conformance_tests.blood` | The official conformance kit in Docker (all 2025-11-25 scenarios, then `server-sse-polling` alone) |
+| `conformance_tests.blood` | The conformance kit in Docker: 2025-11-25, `server-sse-polling`, 2026-07-28, Tasks, Skills |
+| `client_conformance_tests.blood` | The kit's client scenarios, run with `npx` on the host |
 | `python_sdk_tests.blood` | The Python SDK client in Docker, against the fixtures and a derived service (the SDK checks structured content against the output schema) |
 
 The Docker-backed tests use
 [blood-testcontainers](https://github.com/jamesward/blood-testcontainers). They run the kit and
 the Python client on the host network, so these clients reach the server at a real `localhost`
-URL. The first run builds the images `blood-mcp-conformance:0.1.16` and
-`blood-mcp-python-sdk:1.30.0`. Without a Docker daemon, these tests return early and pass.
+URL. The first run builds the images `blood-mcp-conformance:0.1.16`,
+`blood-mcp-conformance:0.2.0-alpha.12` and `blood-mcp-python-sdk:1.30.0`. Without a Docker
+daemon, these tests return early and pass.
+
+The client scenarios need the client binary. Build it and name it in `MCP_CONFORMANCE_CLIENT`;
+without that variable (or without `npx`), the test returns early and passes:
+
+```sh
+blood build mcp.conformance_client.main -o /tmp/mcp-conformance-client
+MCP_CONFORMANCE_CLIENT=/tmp/mcp-conformance-client blood test client_conformance_tests.blood
+```

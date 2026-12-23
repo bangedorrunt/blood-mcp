@@ -18,7 +18,10 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 ## Testing
 
 - `blood test` runs everything. The Docker-backed tests (`conformance_tests.blood`, `python_sdk_tests.blood`) return early without a daemon.
-- The conformance kit version is `KIT_VERSION` in `conformance_tests.blood`; its image is `blood-mcp-conformance:<version>`, built on first use. Fixture names are fixed by the kit: read a scenario's source in the kit before changing one.
+- The conformance kit versions are `KIT_VERSION` (2025-11-25) and `MODERN_KIT_VERSION` (2026-07-28, extensions) in `conformance_tests.blood`; each image is `blood-mcp-conformance:<version>`, built on first use. Fixture names are fixed by the kit: read a scenario's source in the kit before changing one.
+- Extension scenarios (`tasks-*`, `sep-2640-*`) run only with `--force`; the tests name each one.
+- `client_conformance_tests.blood` runs the kit's client scenarios with `npx` when `MCP_CONFORMANCE_CLIENT` names a client built with `blood build mcp.conformance_client.main`.
+- `blood build mcp.conformance.main -o /tmp/mcp-cs` builds the fixtures as a server on `$PORT`, for running single kit scenarios by hand.
 - `blood check` and `blood lint` must stay clean for this package before a commit. `blood-lint.json` allows
   `unwired_export`: the conformance mains make lint treat this library as a binary, and its public API is
   the product.

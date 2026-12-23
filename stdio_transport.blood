@@ -122,6 +122,9 @@ priv fn mcp.stdio_modern(server: mcp.Server, msg: mcp.Incoming) needs { mcp.Feat
         return
     }
     let reply = mcp.handle_modern(server, stream, msg, meta)
-    if reply.status > 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
+    // The client doesn't want the response to a request it cancelled.
+    let cancelled = mcp.Sessions.is_cancelled(mcp.STDIO_SESSION, msg.id)
+    if cancelled { mcp.Sessions.forget_request(mcp.STDIO_SESSION, msg.id) }
+    if reply.status > 0 && !cancelled { let _ = mcp.Sessions.emit(stream, reply.body) }
     mcp.Sessions.drop_stream(stream)
 }

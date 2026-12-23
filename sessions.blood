@@ -164,6 +164,9 @@ pub shareable service mcp.Sessions {
     fn is_cancelled(session: str, id: str) -> bool;
     /// Forgets a finished request's cancellation.
     fn forget_request(session: str, id: str);
+    /// Whether the client closed the connection a 2026-07-28 HTTP request's answer goes to,
+    /// which cancels the request.
+    fn peer_gone(stream: u64) -> bool;
     /// The key that signs `requestState` (32 bytes, random per process).
     fn state_key() -> [u8; 32];
     /// Makes `stream` a `subscriptions/listen` stream with `filter`, its notifications tagged with
@@ -198,7 +201,7 @@ pub shareable service mcp.Sessions {
 }
 
 /// Sessions in memory.
-pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
+pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     let key: [u8; 32] = mcp.random_key()
 
@@ -420,6 +423,13 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, 
     fn forget_request(session: str, id: str) {
         std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.remove("${session}\n${id}") }
     }
+    fn peer_gone(stream: u64) -> bool {
+        let sink = std.sync.Shared.with_mutex(state) { mut s => mcp.sink_of(s, stream) }
+        match sink {
+            .Reply(raw) | .Events(raw) => mcp.closed_by_peer(raw),
+            _ => false,
+        }
+    }
     fn state_key() -> [u8; 32] { key }
     fn add_listener(stream: u64, subscription_id: str, filter: mcp.ListenFilter) {
         std.sync.Shared.with_mutex(state) { mut s => s.listeners.insert(stream, Listener { subscription_id: subscription_id.clone(), filter: filter.clone() }) }
@@ -612,6 +622,33 @@ priv fn mcp.write_frame(raw: i32, frame: str) -> bool needs { std.sys.Net } {
 /// The wall-clock time as RFC 3339 text.
 pub fn mcp.now_text() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+/// Whether the peer closed socket `raw`: it polls readable with nothing to read, or hung up.
+/// Reads nothing, so a request the client sends next is left in place.
+priv fn mcp.closed_by_peer(raw: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
+    let polled = try {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = []
+        let _ = std.sys.Poll.wait(mut p, mut out, .Some(0))?
+        match out.get_view(0) {
+            .Some(e) => (e.readable, e.hangup || e.error),
+            .None => (false, false),
+        }
+    }
+    let (readable, hung_up) = match polled {
+        .Ok(r) => r,
+        // A poller that can't be opened tells nothing: assume the client is still there.
+        .Err(_) => return false,
+    }
+    if hung_up { return true }
+    if !readable { return false }
+    let fd = std.os.from_raw(raw)
+    let pending = std.sys.Net.readable(fd) ?? 1
+    let _ = std.os.into_raw(move fd)
+    pending == 0
 }
 
 priv fn mcp.shutdown_raw(raw: i32) needs { std.sys.Net } {
