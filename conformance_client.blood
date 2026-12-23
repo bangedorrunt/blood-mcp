@@ -60,6 +60,7 @@ priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.
         info: mcp.Implementation { name: "blood-mcp-conformance-client", version: "0.1.0" },
         preferred,
         capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{},\"extensions\":{\"${mcp.SKILLS_EXTENSION}\":{}}}",
+        oauth: oauth_for(scenario, context),
     })?
     defer c.close()
     let tools = c.list_tools()?
@@ -122,4 +123,23 @@ priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.
             if tools.get_view(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
         },
     }
+}
+
+/// The kit's convention for the Client ID Metadata Document URL (`auth/basic-cimd`).
+const CIMD_URL: str = "https://conformance-test.local/client-metadata.json"
+
+/// How to authorize in an `auth/*` scenario: pre-registered credentials from the context when
+/// it has them, else a Client ID Metadata Document, else registration; `client_credentials`
+/// for the scenarios named after it.
+priv fn mcp.conformance_client.oauth_for(scenario: str, context: std.json.Value) -> Option<mcp.OAuthConfig> {
+    if !scenario.starts_with("auth/") { return .None }
+    let id = (context.get_view("client_id") ?? std.json.Value.Null).as_str() ?? ""
+    let secret = (context.get_view("client_secret") ?? std.json.Value.Null).as_str() ?? ""
+    .Some(mcp.OAuthConfig {
+        client_id: id,
+        client_secret: secret,
+        client_metadata_url: CIMD_URL,
+        client_name: "blood-mcp-conformance-client",
+        client_credentials: scenario.starts_with("auth/client-credentials"),
+    })
 }

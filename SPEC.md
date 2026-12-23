@@ -36,4 +36,8 @@ layers. Feature and validation parity with zio-http-mcp is the reference.
 - Extensions: Tasks and Skills, server and client; MCP Apps metadata.
 - A client over Streamable HTTP that negotiates either revision.
 
-Later: authorization, the Events extension, server pagination.
+- Authorization: bearer tokens and Protected Resource Metadata on the server; OAuth
+  discovery, registration, PKCE, refresh and step-up on the client.
+
+Later: the Events extension, server pagination, interactive consent, JWT and introspection
+verifiers.

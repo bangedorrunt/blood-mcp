@@ -252,3 +252,30 @@ test "readme: an MCP Apps tool names its view, and the view carries its metadata
     assert read.meta == "{\"ui\":{\"prefersBorder\":true}}"
     assert std.json.encode(read) == "{\"uri\":\"ui://weather/view.html\",\"mimeType\":\"text/html;profile=mcp-app\",\"text\":\"<!doctype html><title>Weather</title>\",\"_meta\":{\"ui\":{\"prefersBorder\":true}}}"
 }
+
+test "readme: a server that checks tokens challenges a request without one" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static([]), GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let auth = mcp.AuthConfig {
+            resource: "http://localhost:3000/mcp",
+            authorization_servers: ["https://auth.example.com"],
+            required_scopes: ["mcp:read"],
+        }
+        let reply = scope {
+            let server = fork { mcp.serve_http_auth(greeter(), mcp.HttpConfig {}, auth, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let req = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+            let out = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        assert reply.starts_with("HTTP/1.1 401 Unauthorized")
+        assert reply.contains("WWW-Authenticate: Bearer realm=\"mcp\", resource_metadata=\"http://localhost:3000/.well-known/oauth-protected-resource/mcp\", scope=\"mcp:read\"")
+    }
+}

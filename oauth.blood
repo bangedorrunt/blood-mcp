@@ -1,0 +1,496 @@
+/// OAuth for the client (MCP authorization): when a server answers `401`, the client finds
+/// its authorization server from the Protected Resource Metadata (RFC 9728) and the
+/// authorization server's metadata (RFC 8414, OpenID Connect discovery), identifies itself
+/// (pre-registered, a Client ID Metadata Document, or Dynamic Client Registration), runs the
+/// authorization code flow with PKCE, and retries with the token. A `403` with
+/// `insufficient_scope` asks for the extra scopes (step-up), and a refused token is refreshed.
+///
+/// The authorization step fetches the authorization URL and takes the code from the redirect,
+/// which works with an authorization server that approves without asking the user. A browser
+/// for interactive consent isn't supported yet.
+namespace mcp
+
+/// How the client authorizes, in `ClientConfig.oauth`.
+pub struct mcp.OAuthConfig {
+    /// A client id registered with the authorization server beforehand, and its secret.
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    /// The URL of this client's Client ID Metadata Document, used as its client id with an
+    /// authorization server that supports them.
+    pub client_metadata_url: str = ""
+    pub client_name: str = "blood-mcp"
+    pub redirect_uri: str = "http://127.0.0.1:3000/callback"
+    /// The scopes to ask for. Empty: the ones the server's challenge names, else the ones its
+    /// metadata lists.
+    pub scopes: Vec<str> = []
+    /// Use the `client_credentials` grant with `client_id` and `client_secret`, for a client
+    /// acting on its own behalf.
+    pub client_credentials: bool = false
+}
+
+/// What the client learned and holds for one authorization server.
+pub struct mcp.OAuthSession {
+    pub token: str = ""
+    pub refresh_token: str = ""
+    pub resolved: bool = false
+    /// The resource the tokens are for (the metadata's `resource`).
+    pub resource: str = ""
+    pub issuer: str = ""
+    pub iss_supported: bool = false
+    pub authorization_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub client_id: str = ""
+    pub client_secret: str = ""
+    /// `client_secret_basic` or `client_secret_post`, for a client with a secret.
+    pub auth_method: str = "client_secret_basic"
+    pub scopes: Vec<str> = []
+}
+
+/// What a request has tried so far to get authorized.
+@derive(Copy)
+pub struct mcp.AuthTries {
+    pub refreshed: bool = false
+    pub rediscovered: bool = false
+    pub step_ups: u64 = 0
+}
+
+/// Step-up authorizations one request may make before its `403` is final.
+const MAX_STEP_UPS: u64 = 2
+
+/// Answers a `401` or `403` refusal: gets a token it can retry with. `false` when there's
+/// nothing more to try, and the refusal stands.
+pub fn mcp.Client.reauthorize(mut c: mcp.Client, status: u16, challenge: str, mut tries: mcp.AuthTries) -> bool needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let cfg = c.config.oauth ?? return false
+    if status == 403 {
+        if mcp.challenge_param(challenge, "error") != "insufficient_scope" || cfg.client_credentials { return false }
+        if tries.step_ups >= MAX_STEP_UPS { return false }
+        let wanted = mcp.scope_list(mcp.challenge_param(challenge, "scope"))
+        let missing = wanted.filter { s => !c.oauth.scopes.contains(s) }
+        if missing.is_empty() { return false }
+        for s in missing { c.oauth.scopes.push(s.clone()) }
+        tries.step_ups += 1
+        // A refresh can't widen a grant: authorize again.
+        c.oauth.refresh_token = ""
+        c.oauth.token = mcp.oauth_new_token(c.oauth, cfg)?
+        return true
+    }
+    if status != 401 { return false }
+    if tries.refreshed {
+        // A fresh token was refused too: maybe the server moved to another authorization server.
+        if tries.rediscovered { return false }
+        tries.rediscovered = true
+        let current = mcp.current_authorization_server(c.config.url)
+        if current.is_empty() || mcp.trim_slash(current) == mcp.trim_slash(c.oauth.issuer) { return false }
+        if !cfg.client_id.is_empty() {
+            fail mcp.ClientError.Auth { detail: "the authorization server changed from ${c.oauth.issuer} to ${current}, and the pre-registered client id belongs to the old one" }
+        }
+        c.oauth = mcp.oauth_resolve(c.config.url, cfg, "")?
+        c.oauth.token = mcp.oauth_new_token(c.oauth, cfg)?
+        return true
+    }
+    tries.refreshed = true
+    if !c.oauth.resolved { c.oauth = mcp.oauth_resolve(c.config.url, cfg, challenge)? }
+    if !c.oauth.refresh_token.is_empty() {
+        let refreshed = try mcp.oauth_refresh(c.oauth)
+        if refreshed is .Ok((token, refresh)) {
+            c.oauth.token = token
+            if !refresh.is_empty() { c.oauth.refresh_token = refresh }
+            return true
+        }
+    }
+    let (token, refresh) = mcp.oauth_token_pair(c.oauth, cfg)?
+    c.oauth.token = token
+    c.oauth.refresh_token = refresh
+    true
+}
+
+priv fn mcp.oauth_new_token(s: mcp.OAuthSession, cfg: mcp.OAuthConfig) -> str needs { mcp.ClientIo } fails { mcp.ClientError } {
+    mcp.oauth_token_pair(s, cfg)?.0
+}
+
+/// A new access token and refresh token for session `s`.
+priv fn mcp.oauth_token_pair(s: mcp.OAuthSession, cfg: mcp.OAuthConfig) -> (str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    if cfg.client_credentials {
+        let form = "grant_type=client_credentials&resource=${mcp.form_encode(s.resource)}"
+        if !cfg.scopes.is_empty() { form.push("&scope=${mcp.form_encode(std.text.join(cfg.scopes, " "))}") }
+        return mcp.token_request(mcp.TokenClient { endpoint: s.token_endpoint.clone(), client_id: cfg.client_id.clone(), secret: cfg.client_secret.clone(), method: "client_secret_basic" }, form)?
+    }
+    mcp.authorization_code_flow(s, cfg)?
+}
+
+/// Finds the authorization server for the MCP server at `url` and identifies the client
+/// there. `challenge` is the `WWW-Authenticate` of the refusal, or `""`.
+pub fn mcp.oauth_resolve(url: str, cfg: mcp.OAuthConfig, challenge: str) -> mcp.OAuthSession needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let advertised = mcp.challenge_param(challenge, "resource_metadata")
+    let named: Vec<str> = [advertised.clone()]
+    let candidates = if advertised.is_empty() { mcp.default_prm_urls(url) } else { named }
+    let prm_found = mcp.first_json(candidates)
+    let (resource, meta, prm) = match prm_found {
+        .Some((prm_url, prm)) => {
+            let resource = (prm.get_view("resource") ?? std.json.Value.Null).as_str() ?? fail mcp.ClientError.Auth { detail: "the metadata at ${prm_url} has no resource" }
+            if !mcp.resource_matches(resource, url) {
+                fail mcp.ClientError.Auth { detail: "the metadata's resource ${resource} isn't the MCP server ${url}: refusing to ask for a token for another resource" }
+            }
+            let servers = prm.get_view("authorization_servers") ?? std.json.Value.Null
+            let issuer = (servers.at_view(0) ?? std.json.Value.Null).as_str() ?? fail mcp.ClientError.Auth { detail: "the metadata at ${prm_url} names no authorization server" }
+            (resource, mcp.as_metadata(issuer)?, prm.clone())
+        },
+        // A server that names no metadata and has none predates RFC 9728 (2025-03-26): its
+        // origin is the authorization server, with default endpoints if it has no metadata.
+        .None => {
+            if !advertised.is_empty() { fail mcp.ClientError.Auth { detail: "no protected resource metadata at ${advertised}" } }
+            let origin = mcp.origin_of(url)
+            let meta = (try mcp.as_metadata(origin)).ok() ?? mcp.AsMetadata {
+                issuer: origin.clone(),
+                authorization_endpoint: "${origin}/authorize",
+                token_endpoint: "${origin}/token",
+                registration_endpoint: "${origin}/register",
+            }
+            (url.clone(), meta, std.json.Value.Null)
+        },
+    }
+    let scopes = if !cfg.scopes.is_empty() {
+        cfg.scopes.clone()
+    } else {
+        let hinted = mcp.scope_list(mcp.challenge_param(challenge, "scope"))
+        if !hinted.is_empty() {
+            hinted
+        } else {
+            let listed: Vec<str> = []
+            let supported = prm.get_view("scopes_supported") ?? std.json.Value.Null
+            for i in 0..supported.len() {
+                if (supported.at_view(i) ?? std.json.Value.Null).as_str() is .Some(s) { listed.push(s) }
+            }
+            listed
+        }
+    }
+    // Ask for a refresh token where the authorization server offers them.
+    if meta.scopes_supported.contains("offline_access") && !scopes.contains("offline_access") && !cfg.client_credentials {
+        scopes.push("offline_access")
+    }
+    let session = mcp.OAuthSession {
+        resolved: true,
+        resource,
+        issuer: meta.issuer.clone(),
+        iss_supported: meta.iss_supported,
+        authorization_endpoint: meta.authorization_endpoint.clone(),
+        token_endpoint: meta.token_endpoint.clone(),
+        scopes,
+    }
+    if cfg.client_credentials {
+        session.client_id = cfg.client_id.clone()
+        session.client_secret = cfg.client_secret.clone()
+        return session
+    }
+    if !cfg.client_id.is_empty() {
+        session.client_id = cfg.client_id.clone()
+        session.client_secret = cfg.client_secret.clone()
+    } else if !cfg.client_metadata_url.is_empty() && meta.cimd_supported {
+        session.client_id = cfg.client_metadata_url.clone()
+    } else if !meta.registration_endpoint.is_empty() {
+        let (id, secret, method) = mcp.register_client(meta.registration_endpoint, cfg, session.scopes)?
+        session.client_id = id
+        session.client_secret = secret
+        if method == "client_secret_basic" || method == "client_secret_post" { session.auth_method = method }
+    } else {
+        fail mcp.ClientError.Auth { detail: "no way to identify the client: no pre-registered client id, no Client ID Metadata Document support, and no registration endpoint" }
+    }
+    if session.auth_method == "client_secret_basic" && !meta.auth_methods.is_empty()
+        && !meta.auth_methods.contains("client_secret_basic") && meta.auth_methods.contains("client_secret_post") {
+        session.auth_method = "client_secret_post"
+    }
+    session
+}
+
+/// An authorization server's metadata, the fields the client uses.
+pub struct mcp.AsMetadata {
+    pub issuer: str
+    pub authorization_endpoint: str = ""
+    pub token_endpoint: str = ""
+    pub registration_endpoint: str = ""
+    pub cimd_supported: bool = false
+    pub iss_supported: bool = false
+    pub scopes_supported: Vec<str> = []
+    pub auth_methods: Vec<str> = []
+}
+
+/// The metadata of the authorization server `issuer`, from its well-known URLs in the order
+/// the spec gives. Its `issuer` must be `issuer` exactly (RFC 8414 §3.3).
+pub fn mcp.as_metadata(issuer: str) -> mcp.AsMetadata needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let (_, m) = mcp.first_json(mcp.as_metadata_urls(issuer)) ?? fail mcp.ClientError.Auth { detail: "no authorization server metadata for ${issuer}" }
+    let declared = (m.get_view("issuer") ?? std.json.Value.Null).as_str() ?? ""
+    if declared != issuer { fail mcp.ClientError.Auth { detail: "the authorization server metadata names issuer ${declared}, not ${issuer}" } }
+    mcp.AsMetadata {
+        issuer: declared,
+        authorization_endpoint: mcp.json_str(m, "authorization_endpoint"),
+        token_endpoint: mcp.json_str(m, "token_endpoint"),
+        registration_endpoint: mcp.json_str(m, "registration_endpoint"),
+        cimd_supported: (m.get_view("client_id_metadata_document_supported") ?? std.json.Value.Null).as_bool() ?? false,
+        iss_supported: (m.get_view("authorization_response_iss_parameter_supported") ?? std.json.Value.Null).as_bool() ?? false,
+        scopes_supported: mcp.json_strs(m, "scopes_supported"),
+        auth_methods: mcp.json_strs(m, "token_endpoint_auth_methods_supported"),
+    }
+}
+
+priv fn mcp.json_str(v: std.json.Value, key: str) -> str { (v.get_view(key) ?? std.json.Value.Null).as_str() ?? "" }
+
+priv fn mcp.json_strs(v: std.json.Value, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let list = v.get_view(key) ?? return out
+    for i in 0..list.len() {
+        if (list.at_view(i) ?? std.json.Value.Null).as_str() is .Some(s) { out.push(s) }
+    }
+    out
+}
+
+/// The authorization server the MCP server's metadata names now, or `""`.
+priv fn mcp.current_authorization_server(url: str) -> str needs { mcp.ClientIo } {
+    let (_, prm) = mcp.first_json(mcp.default_prm_urls(url)) ?? return ""
+    let servers = prm.get_view("authorization_servers") ?? std.json.Value.Null
+    (servers.at_view(0) ?? std.json.Value.Null).as_str() ?? ""
+}
+
+/// Registers the client (RFC 7591): its id, secret and token endpoint authentication method.
+priv fn mcp.register_client(endpoint: str, cfg: mcp.OAuthConfig, scopes: Vec<str>) -> (str, str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let loopback = cfg.redirect_uri.starts_with("http://127.0.0.1") || cfg.redirect_uri.starts_with("http://localhost") || cfg.redirect_uri.starts_with("http://[::1]")
+    let body = "{\"client_name\":${std.json.encode(cfg.client_name)},\"redirect_uris\":[${std.json.encode(cfg.redirect_uri)}],\"grant_types\":[\"authorization_code\",\"refresh_token\"],\"response_types\":[\"code\"],\"token_endpoint_auth_method\":\"none\",\"application_type\":\"${if loopback { "native" } else { "web" }}\""
+    if !scopes.is_empty() { body.push(",\"scope\":${std.json.encode(std.text.join(scopes, " "))}") }
+    body.push("}")
+    let req = http.ClientRequest.post(endpoint).with_json_body(body)
+    let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
+    let (status, _, text) = mcp.oauth_exchange(req)?
+    if status < 200 || status >= 300 { fail mcp.ClientError.Auth { detail: "client registration at ${endpoint} answered ${status}: ${text}" } }
+    let v = std.json.Value.parse(text) ?? fail mcp.ClientError.Auth { detail: "client registration answered something that isn't JSON" }
+    let id = mcp.json_str(v, "client_id")
+    if id.is_empty() { fail mcp.ClientError.Auth { detail: "client registration answered no client_id" } }
+    (id, mcp.json_str(v, "client_secret"), mcp.json_str(v, "token_endpoint_auth_method"))
+}
+
+/// The authorization code flow with PKCE: the access token and refresh token.
+priv fn mcp.authorization_code_flow(s: mcp.OAuthSession, cfg: mcp.OAuthConfig) -> (str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    if s.authorization_endpoint.is_empty() { fail mcp.ClientError.Auth { detail: "the authorization server has no authorization endpoint" } }
+    let verifier = mcp.random_url_safe(32)
+    let state = mcp.random_url_safe(16)
+    let challenge = std.enc.base64_str(std.crypto.sha256(std.bytes.of_str(verifier)), .UrlNoPad)
+    let query = "response_type=code&client_id=${mcp.form_encode(s.client_id)}&redirect_uri=${mcp.form_encode(cfg.redirect_uri)}&code_challenge=${challenge}&code_challenge_method=S256&state=${state}&resource=${mcp.form_encode(s.resource)}"
+    if !s.scopes.is_empty() { query.push("&scope=${mcp.form_encode(std.text.join(s.scopes, " "))}") }
+    let sep = if s.authorization_endpoint.contains("?") { "&" } else { "?" }
+    let req = http.ClientRequest.get("${s.authorization_endpoint}${sep}${query}")
+    let (status, location, text) = mcp.oauth_exchange(req)?
+    if location.is_empty() { fail mcp.ClientError.Auth { detail: "the authorization endpoint answered ${status} without a redirect: ${text}" } }
+    let params = mcp.query_params(location)
+    // RFC 9207: check `iss` before acting on anything else in the response.
+    match params.get_view("iss") {
+        .Some(i) => if i != s.issuer { fail mcp.ClientError.Auth { detail: "the authorization response's iss ${i} isn't ${s.issuer}" } },
+        .None => if s.iss_supported { fail mcp.ClientError.Auth { detail: "the authorization server sends iss, but this response has none" } },
+    }
+    if !(params.get_view("state") is .Some(st) && st == state) { fail mcp.ClientError.Auth { detail: "the authorization response's state doesn't match" } }
+    if params.get_view("error") is .Some(e) { fail mcp.ClientError.Auth { detail: "authorization failed: ${e} ${params.get_cloned("error_description") ?? ""}" } }
+    let code = params.get_cloned("code") ?? fail mcp.ClientError.Auth { detail: "the authorization response has no code" }
+    let form = "grant_type=authorization_code&code=${mcp.form_encode(code)}&redirect_uri=${mcp.form_encode(cfg.redirect_uri)}&code_verifier=${verifier}&resource=${mcp.form_encode(s.resource)}"
+    mcp.token_request(mcp.token_client(s), form)?
+}
+
+/// A refreshed access token, and the new refresh token if one came.
+priv fn mcp.oauth_refresh(s: mcp.OAuthSession) -> (str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let form = "grant_type=refresh_token&refresh_token=${mcp.form_encode(s.refresh_token)}&resource=${mcp.form_encode(s.resource)}"
+    mcp.token_request(mcp.token_client(s), form)?
+}
+
+/// Who asks the token endpoint, and how it authenticates.
+priv struct mcp.TokenClient {
+    endpoint: str
+    client_id: str
+    secret: str
+    /// `client_secret_basic` or `client_secret_post`; unused without a secret.
+    method: str
+}
+
+priv fn mcp.token_client(s: mcp.OAuthSession) -> mcp.TokenClient {
+    mcp.TokenClient { endpoint: s.token_endpoint.clone(), client_id: s.client_id.clone(), secret: s.client_secret.clone(), method: s.auth_method.clone() }
+}
+
+/// POSTs `form` to the token endpoint with the client's authentication: the access token and
+/// refresh token.
+priv fn mcp.token_request(t: mcp.TokenClient, form: str) -> (str, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let endpoint = t.endpoint.clone()
+    let client_id = t.client_id.clone()
+    let secret = t.secret.clone()
+    let method = t.method.clone()
+    if endpoint.is_empty() { fail mcp.ClientError.Auth { detail: "the authorization server has no token endpoint" } }
+    let body = form.clone()
+    let headers: Vec<(str, str)> = [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json")]
+    if secret.is_empty() {
+        body.push("&client_id=${mcp.form_encode(client_id)}")
+    } else if method == "client_secret_post" {
+        body.push("&client_id=${mcp.form_encode(client_id)}&client_secret=${mcp.form_encode(secret)}")
+    } else {
+        headers.push(("Authorization", "Basic ${std.enc.base64_str(std.bytes.of_str("${client_id}:${secret}"), .Standard)}"))
+    }
+    let req = http.ClientRequest.post(endpoint).with_text_body(body)
+    for (n, v) in headers {
+        req = (try req.clone().with_header(n, v)).ok() ?? req
+    }
+    let (status, _, text) = mcp.oauth_exchange(req)?
+    if status < 200 || status >= 300 { fail mcp.ClientError.Auth { detail: "the token endpoint answered ${status}: ${text}" } }
+    let v = std.json.Value.parse(text) ?? fail mcp.ClientError.Auth { detail: "the token endpoint answered something that isn't JSON" }
+    let token = mcp.json_str(v, "access_token")
+    if token.is_empty() { fail mcp.ClientError.Auth { detail: "the token response has no access_token" } }
+    (token, mcp.json_str(v, "refresh_token"))
+}
+
+/// One OAuth exchange, redirects not followed: status, `Location`, body.
+priv fn mcp.oauth_exchange(req: http.ClientRequest) -> (u16, str, str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcp.ClientError } {
+    try {
+        let s = http.HttpStream.open(req, stream_config())?
+        defer http.HttpStream.close(move s)
+        let location = s.header("location") ?? ""
+        let body = s.read_all_bytes()?
+        (s.status(), location, std.text.from_utf8_lossy(body.view_of()))
+    } catch {
+        e => fail mcp.ClientError.Auth { detail: std.text.show(e) },
+    }
+}
+
+/// The first of `urls` that answers a JSON object, with that object.
+priv fn mcp.first_json(urls: Vec<str>) -> Option<(str, std.json.Value)> needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    for u in urls {
+        let req = http.ClientRequest.get(u)
+        let req = (try req.clone().with_header("Accept", "application/json")).ok() ?? req
+        let got = try mcp.oauth_exchange(req)
+        let .Ok((status, _, text)) = got else { continue }
+        if status != 200 { continue }
+        let v = (try std.json.Value.parse(text)).ok() ?? continue
+        if v.is_object() { return .Some((u.clone(), v)) }
+    }
+    .None
+}
+
+/// Where a server's Protected Resource Metadata may be (RFC 9728 §3.1): under its path, then
+/// at the root.
+pub fn mcp.default_prm_urls(url: str) -> Vec<str> {
+    let origin = mcp.origin_of(url)
+    let root = "${origin}/.well-known/oauth-protected-resource"
+    let path = mcp.trim_slash(path_of(url))
+    if path.is_empty() || path == "/" { return [root] }
+    ["${root}${path}", root]
+}
+
+/// Where an authorization server's metadata may be, in the order the spec gives.
+pub fn mcp.as_metadata_urls(issuer: str) -> Vec<str> {
+    let trimmed = mcp.trim_slash(issuer)
+    let origin = mcp.origin_of(trimmed)
+    let path = if origin.len() < trimmed.len() { trimmed[origin.len()..trimmed.len()].clone() } else { "" }
+    if path.is_empty() {
+        return ["${trimmed}/.well-known/oauth-authorization-server", "${trimmed}/.well-known/openid-configuration"]
+    }
+    ["${origin}/.well-known/oauth-authorization-server${path}", "${origin}/.well-known/openid-configuration${path}", "${origin}${path}/.well-known/openid-configuration"]
+}
+
+/// Whether metadata `resource` is the MCP server at `url` (RFC 9728 §3.3): same origin, and
+/// its path is the server's or a prefix of it.
+pub fn mcp.resource_matches(resource: str, url: str) -> bool {
+    if mcp.normal_origin(resource) != mcp.normal_origin(url) { return false }
+    let r = mcp.trim_slash(path_of(resource))
+    let s = mcp.trim_slash(path_of(url))
+    r.is_empty() || r == "/" || s == r || s.starts_with("${r}/")
+}
+
+/// `scheme://host[:port]` of `url`.
+priv fn mcp.origin_of(url: str) -> str {
+    let scheme_end = (try url.find("://")).ok() ?? return url.clone()
+    let end = (try url.find_from("/", scheme_end + 3)).ok() ?? url.len()
+    let q = (try url.find("?")).ok() ?? url.len()
+    url[0..std.num.min(end, q)].clone()
+}
+
+/// The origin with scheme and host in lower case and the scheme's default port spelled out.
+priv fn mcp.normal_origin(url: str) -> str {
+    let o = mcp.origin_of(url).lower()
+    let scheme_end = (try o.find("://")).ok() ?? return o
+    let authority = o[scheme_end + 3..o.len()]
+    if authority.contains(":") && !authority.ends_with("]") { return o }
+    if o.starts_with("https://") { return "${o}:443" }
+    if o.starts_with("http://") { return "${o}:80" }
+    o
+}
+
+priv fn mcp.trim_slash(s: str) -> str { if s.ends_with("/") { s[0..s.len() - 1].clone() } else { s.clone() } }
+
+/// The value of parameter `name` in a `WWW-Authenticate` challenge, unquoted, or `""`.
+pub fn mcp.challenge_param(header: str, name: str) -> str {
+    let marker = "${name}="
+    let from: u64 = 0
+    loop {
+        let at = (try header.find_from(marker, from)).ok() ?? return ""
+        let boundary = at == 0 || header.byte(at - 1) == ' ' || header.byte(at - 1) == ','
+        if !boundary {
+            from = at + 1
+            continue
+        }
+        let rest = header[at + marker.len()..header.len()].clone()
+        if rest.starts_with("\"") {
+            let close = (try rest.find_from("\"", 1)).ok() ?? rest.len()
+            let inner = rest[1..close].clone()
+            return inner.replace("\\\"", "\"")
+        }
+        let comma = (try rest.find(",")).ok() ?? rest.len()
+        return rest[0..comma].trim().clone()
+    }
+}
+
+priv fn mcp.scope_list(text: str) -> Vec<str> { text.split(" ").filter { s => !s.is_empty() } }
+
+/// The query parameters of `url`, percent-decoded.
+priv fn mcp.query_params(url: str) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let q = (try url.find("?")).ok() ?? return out
+    let end = (try url.find("#")).ok() ?? url.len()
+    if q + 1 >= end { return out }
+    let query = url[q + 1..end].clone()
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let eq = (try pair.find("=")).ok() ?? pair.len()
+        let value = if eq < pair.len() { mcp.percent_decode(pair[eq + 1..pair.len()]) } else { "" }
+        out.insert(mcp.percent_decode(pair[0..eq]), value)
+    }
+    out
+}
+
+/// `s` percent-encoded for a form or query: everything but unreserved characters.
+pub fn mcp.form_encode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~' {
+            out.push_byte(b)
+        } else {
+            out.push_str("%${std.enc.hex_str_in([b], .Upper)}")
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mcp.percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < s.len() {
+            let hex = (try std.enc.hex_decode_vec(s[i + 1..i + 3])).ok() ?? []
+            if hex.len() == 1 {
+                out.push_byte(hex[0])
+                i += 3
+                continue
+            }
+        }
+        out.push_byte(if b == '+' { ' ' } else { b })
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn mcp.random_url_safe(n: u64) -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(n) ?? []
+    std.enc.base64_str(bytes, .UrlNoPad)
+}

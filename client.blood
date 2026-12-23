@@ -18,6 +18,10 @@ pub enum mcp.ClientError {
     Protocol { detail: str }
     /// A skill file didn't match the entry it was listed in; its content must not be used.
     Verification { uri: str, detail: str }
+    /// Authorizing with the server's authorization server failed.
+    Auth { detail: str }
+    /// The server refused the request (`401` or `403`), with its `WWW-Authenticate` challenge.
+    Unauthorized { status: u16, challenge: str, body: str }
 }
 
 /// Answers the input a server asks for.
@@ -51,6 +55,8 @@ pub struct mcp.ClientConfig {
     pub timeout_ms: u64 = 60_000
     /// How many rounds of input a 2026-07-28 request may need before the client gives up.
     pub max_rounds: u64 = 8
+    /// How to authorize when the server asks for a token; `None` sends none.
+    pub oauth: Option<mcp.OAuthConfig> = .None
 }
 
 /// A connection to one server.
@@ -68,10 +74,12 @@ pub struct mcp.Client {
     priv next_id: u64
     /// `x-mcp-header` annotations by tool, learned from `list_tools`.
     priv header_tools: Map<str, Vec<(Vec<str>, str)>>
+    /// The authorization state: tokens and what discovery found.
+    pub oauth: mcp.OAuthSession = mcp.OAuthSession {}
 }
 
 /// Everything a client needs.
-pub bundle mcp.ClientIo = { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
+pub bundle mcp.ClientIo = { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Random, std.sys.Stdio, std.tasks.Tasks }
 
 /// Whether the client speaks the stateless revision with this server.
 pub fn mcp.Client.is_modern(c: mcp.Client) -> bool { c.version == mcp.MODERN_VERSION }
@@ -291,6 +299,7 @@ priv fn mcp.Client.request_named(mut c: mcp.Client, method: str, params: str, na
     if !c.is_modern() { return c.request_legacy(method, params)? }
     let base = params.clone()
     let retried_header = false
+    let tries = mcp.AuthTries {}
     loop (round: u64 = 0) {
         let id = c.next_id
         c.next_id += 1
@@ -308,6 +317,10 @@ priv fn mcp.Client.request_named(mut c: mcp.Client, method: str, params: str, na
                     continue(round)
                 }
                 fail mcp.ClientError.Rpc { code, message, data }
+            },
+            .Err(mcp.ClientError.Unauthorized { status, challenge, body }) => {
+                if !c.reauthorize(status, challenge, mut tries)? { fail mcp.ClientError.Unauthorized { status, challenge, body } }
+                continue(round)
             },
             .Err(e) => fail e,
         }
@@ -345,6 +358,20 @@ priv fn mcp.retry_params(params: str, result: std.json.Value) -> str needs { mcp
 /// A 2025-11-25 request: the session's headers, and requests the server sends on the call's
 /// stream answered as they arrive.
 priv fn mcp.Client.request_legacy(mut c: mcp.Client, method: str, params: str) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let tries = mcp.AuthTries {}
+    loop {
+        let r = try c.request_legacy_once(method, params)
+        match move r {
+            .Ok(v) => return v,
+            .Err(mcp.ClientError.Unauthorized { status, challenge, body }) => {
+                if !c.reauthorize(status, challenge, mut tries)? { fail mcp.ClientError.Unauthorized { status, challenge, body } }
+            },
+            .Err(e) => fail e,
+        }
+    }
+}
+
+priv fn mcp.Client.request_legacy_once(mut c: mcp.Client, method: str, params: str) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
     let id = c.next_id
     c.next_id += 1
     let body = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params}}"
@@ -378,6 +405,7 @@ priv fn mcp.Client.request_legacy(mut c: mcp.Client, method: str, params: str) -
 /// The headers of a standalone `GET`.
 priv fn mcp.standalone_headers(c: mcp.Client) -> Vec<(str, str)> {
     let h: Vec<(str, str)> = [("Accept", "text/event-stream"), ("Mcp-Session-Id", c.session.clone()), ("MCP-Protocol-Version", c.version.clone())]
+    if !c.oauth.token.is_empty() { h.push(("Authorization", "Bearer ${c.oauth.token}")) }
     for x in c.config.headers { h.push(x.clone()) }
     h
 }
@@ -464,6 +492,7 @@ priv fn mcp.base_request(c: mcp.Client, method: http.Method) -> http.ClientReque
     for h in c.config.headers { all.push(h.clone()) }
     if !c.session.is_empty() { all.push(("Mcp-Session-Id", c.session.clone())) }
     if c.version != "" && c.version != "2025-03-26" { all.push(("MCP-Protocol-Version", c.version.clone())) }
+    if !c.oauth.token.is_empty() { all.push(("Authorization", "Bearer ${c.oauth.token}")) }
     for (n, v) in all {
         req = (try req.clone().with_header(n, v)).ok() ?? req
     }
@@ -582,14 +611,25 @@ priv fn mcp.warn(text: str) needs { std.sys.Stdio } {
 /// One exchange: status, the `Mcp-Session-Id` header, and the body.
 priv fn mcp.exchange_once(c: mcp.Client, req: http.ClientRequest) -> (u16, str, str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcp.ClientError } {
     let _ = c
-    try {
+    let out = try {
         let s = http.HttpStream.open(req, mcp.stream_config())?
         defer http.HttpStream.close(move s)
         let session = s.header("mcp-session-id") ?? ""
+        let challenge = s.header("www-authenticate") ?? ""
         let body = s.read_all_bytes()?
-        (s.status(), session, std.text.from_utf8_lossy(body.view_of()))
+        (s.status(), session, std.text.from_utf8_lossy(body.view_of()), challenge)
     } catch {
         e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
+    }
+    let (status, session, text, challenge) = out
+    mcp.check_refused(status, challenge, text)?
+    (status, session, text)
+}
+
+/// Fails `Unauthorized` for a `401`, and for a `403` that carries a challenge.
+priv fn mcp.check_refused(status: u16, challenge: str, body: str) fails { mcp.ClientError } {
+    if status == 401 || (status == 403 && !challenge.is_empty()) {
+        fail mcp.ClientError.Unauthorized { status, challenge: challenge.clone(), body: body.clone() }
     }
 }
 
@@ -605,6 +645,7 @@ priv fn mcp.exchange_modern(c: mcp.Client, req: http.ClientRequest, id: u64) -> 
         let s = http.HttpStream.open(req, mcp.stream_config())?
         defer http.HttpStream.close(move s)
         let kind = s.header("content-type") ?? ""
+        let challenge = s.header("www-authenticate") ?? ""
         if kind.starts_with("text/event-stream") {
             let parser = http.SseParser.new()
             let found = ""
@@ -614,14 +655,15 @@ priv fn mcp.exchange_modern(c: mcp.Client, req: http.ClientRequest, id: u64) -> 
                     break
                 }
             }
-            (s.status(), found)
+            (s.status(), found, challenge)
         } else {
             let body = s.read_all_bytes()?
-            (s.status(), std.text.from_utf8_lossy(body.view_of()))
+            (s.status(), std.text.from_utf8_lossy(body.view_of()), challenge)
         }
     } catch {
         e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
     }
+    mcp.check_refused(answer.0, answer.2, answer.1)?
     mcp.reply_result(answer.0, answer.1)?
 }
 
@@ -683,7 +725,7 @@ priv fn mcp.read_legacy(c: mcp.Client, req: http.ClientRequest, id: u64) -> (u16
         let kind = s.header("content-type") ?? ""
         if !kind.starts_with("text/event-stream") {
             let body = s.read_all_bytes()?
-            (s.status(), session, std.text.from_utf8_lossy(body.view_of()), "", 0u64)
+            (s.status(), session, std.text.from_utf8_lossy(body.view_of()), "", 0u64, s.header("www-authenticate") ?? "")
         } else {
             let parser = http.SseParser.new()
             let found = ""
@@ -700,13 +742,16 @@ priv fn mcp.read_legacy(c: mcp.Client, req: http.ClientRequest, id: u64) -> (u16
                 // A request from the server: answer it once the stream is read past it.
                 if mcp.is_server_request(event.data) { mcp.answer_server_request(c, event.data) }
             }
-            (s.status(), session, found, last, retry)
+            (s.status(), session, found, last, retry, "")
         }
     } catch {
         e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
     }
     let _ = pending
-    out
+    let (status, session, text, last, retry, challenge) = out
+    // A refusal ends the read; the caller authorizes and retries.
+    mcp.check_refused(status, challenge, text)?
+    (status, session, text, last, retry)
 }
 
 priv fn mcp.is_server_request(data: str) -> bool {

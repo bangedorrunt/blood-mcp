@@ -6,8 +6,7 @@ namespace mcp.client_conformance
 
 const KIT: str = "@modelcontextprotocol/conformance@0.2.0-alpha.12"
 
-/// The scenarios graded on each revision. Authorization isn't implemented, so its scenarios
-/// aren't run.
+/// The scenarios graded on each revision.
 priv fn legacy_scenarios() -> Vec<str> {
     ["initialize", "tools_call", "elicitation-sep1034-client-defaults", "sse-retry", "json-schema-2020-12-preservation"]
 }
@@ -26,9 +25,37 @@ priv fn skill_scenarios() -> Vec<str> {
     ["sep-2640-client-no-prefetch", "sep-2640-client-verify-digest", "sep-2640-client-verify-size", "sep-2640-client-verify-frontmatter"]
 }
 
+/// The authorization scenarios, each on every revision the kit lists it for. Of the
+/// extensions, `client-credentials-basic` is graded; JWT client authentication, DPoP,
+/// enterprise-managed authorization and workload identity aren't implemented.
+priv fn auth_scenarios() -> Vec<(str, str)> {
+    let both = [
+        "auth/metadata-default", "auth/metadata-var1", "auth/metadata-var2", "auth/metadata-var3", "auth/basic-cimd",
+        "auth/scope-from-www-authenticate", "auth/scope-from-scopes-supported", "auth/scope-omitted-when-undefined",
+        "auth/scope-step-up", "auth/scope-retry-limit", "auth/token-endpoint-auth-basic", "auth/token-endpoint-auth-post",
+        "auth/token-endpoint-auth-none", "auth/pre-registration",
+    ]
+    let modern = [
+        "auth/resource-mismatch", "auth/offline-access-scope", "auth/offline-access-not-supported",
+        "auth/authorization-server-migration", "auth/iss-supported", "auth/iss-not-advertised", "auth/iss-supported-missing",
+        "auth/iss-wrong-issuer", "auth/iss-unexpected", "auth/iss-normalized", "auth/metadata-issuer-mismatch",
+    ]
+    let out: Vec<(str, str)> = []
+    for sc in both {
+        out.push((sc.clone(), "2025-11-25"))
+        out.push((sc.clone(), "2026-07-28"))
+    }
+    for sc in modern { out.push((sc.clone(), "2026-07-28")) }
+    for sc in ["auth/token-endpoint-auth-basic", "auth/token-endpoint-auth-post", "auth/token-endpoint-auth-none"] { out.push((sc.clone(), "2025-06-18")) }
+    out.push(("auth/2025-03-26-oauth-metadata-backcompat", "2025-03-26"))
+    out.push(("auth/2025-03-26-oauth-endpoint-fallback", "2025-03-26"))
+    out.push(("auth/client-credentials-basic", "2026-07-28"))
+    out
+}
+
 /// Runs scenario `scenario` at `version`. Answers whether every check passed, and the output.
 priv fn grade(client: str, scenario: str, version: str) -> (bool, str) needs { std.sys.Process } fails { std.sys.IoError } {
-    let extension = skill_scenarios().contains(scenario)
+    let extension = skill_scenarios().contains(scenario) || scenario == "auth/client-credentials-basic"
     let cmd = std.sys.command("npx")
     cmd.args = ["-y", KIT, "client", "--command", client.clone(), "--scenario", scenario.clone(), "--spec-version", version.clone()]
     if extension { cmd.args.push("--force") }
@@ -36,7 +63,7 @@ priv fn grade(client: str, scenario: str, version: str) -> (bool, str) needs { s
     let out = std.sys.Process.run_status(cmd)?
     let text = "${out.stdout}${out.stderr}"
     let ok = out.status is .Code { code: 0 } && text.contains(" 0 failed, 0 warnings") && !text.contains("TIMED OUT")
-        && (!extension || text.contains("Passed: 1/1,"))
+        && (!skill_scenarios().contains(scenario) || text.contains("Passed: 1/1,"))
     (ok, text)
 }
 
@@ -47,7 +74,7 @@ priv fn npx_available() -> bool needs { std.sys.Process } {
     r is .Ok(out) && out.status is .Code { code: 0 }
 }
 
-@timeout(ms: 900000)
+@timeout(ms: 2700000)
 test "client conformance: the kit's client scenarios pass on both revisions" {
     provide { std.sys.Host } {
         let client = std.sys.Env.var("MCP_CONFORMANCE_CLIENT") ?? ""
@@ -64,6 +91,13 @@ test "client conformance: the kit's client scenarios pass on both revisions" {
             let (ok, text) = grade(client, sc, "2026-07-28")?
             if !ok {
                 failed.push("2026-07-28 ${sc}")
+                let _ = dbg(text)
+            }
+        }
+        for (sc, version) in auth_scenarios() {
+            let (ok, text) = grade(client, sc, version)?
+            if !ok {
+                failed.push("${version} ${sc}")
                 let _ = dbg(text)
             }
         }

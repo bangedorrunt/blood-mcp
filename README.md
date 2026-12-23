@@ -4,7 +4,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server and client li
 [Blood](https://github.com/anomalyco/blood). It implements the
 [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25) and
 [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) revisions, over stdio
-and Streamable HTTP, and the Tasks, Skills and MCP Apps extensions.
+and Streamable HTTP, the Tasks, Skills and MCP Apps extensions, and authorization on both sides.
 
 > Blood is pre-alpha, and so is this library.
 
@@ -18,7 +18,7 @@ says, with no expected failures:
 | 0.2.0-alpha.12 | `--requirements 2026-07-28` (every scenario the revision requires) | All pass |
 | 0.2.0-alpha.12 | The Tasks scenarios (`tasks-*`) on 2026-07-28 | All pass |
 | 0.2.0-alpha.12 | The Skills server scenarios (`sep-2640-skills-*`) on both revisions | All pass |
-| 0.2.0-alpha.12 | The client scenarios on both revisions, Skills included, authorization aside | All pass |
+| 0.2.0-alpha.12 | The client scenarios on every revision they're listed for, authorization and Skills included | All pass |
 
 The official SDKs interoperate both ways, their clients against this server and this client
 against their servers: the Python SDK (`mcp` 1.30.0) on 2025-11-25, and the TypeScript SDK v2
@@ -352,6 +352,53 @@ let read = mcp.app_contents("ui://weather/view.html", "<!doctype html><title>Wea
 Tools, resources, contents and tool results all carry `_meta` as JSON text in their `meta`
 field.
 
+## Authorization
+
+### On the server
+
+`mcp.serve_http_auth(server, config, auth, listener)` serves like `serve_http`, but every
+request needs a bearer token. Provide an `mcp.TokenVerifier`; `mcp.TokenVerifier.Static`
+accepts a fixed list of tokens, each with its `mcp.Principal`.
+
+```blood
+let auth = mcp.AuthConfig {
+    resource: "http://localhost:3000/mcp",
+    authorization_servers: ["https://auth.example.com"],
+    required_scopes: ["mcp:read"],
+}
+mcp.serve_http_auth(server, mcp.HttpConfig {}, auth, listener)
+```
+
+- The token's `audience` must name `auth.resource` (RFC 8707), and it must hold every scope
+  in `required_scopes`.
+- A refused request gets `401` (`403` for a missing scope) with a `WWW-Authenticate`
+  challenge naming the metadata URL and the scopes (RFC 6750, RFC 9728).
+- The Protected Resource Metadata is served at
+  `/.well-known/oauth-protected-resource` plus the resource's path, and at the root.
+- A 2025-11-25 session belongs to the principal that created it; another principal's token
+  gets `403` on it.
+- `mcp.principal(ctx)` answers who called, on both revisions.
+
+### On the client
+
+Set `ClientConfig.oauth` and the client authorizes when a server answers `401`:
+
+- It reads the server's Protected Resource Metadata (from the challenge's
+  `resource_metadata`, else its well-known URLs), checks its `resource` names the server, and
+  reads the authorization server's metadata, whose `issuer` must match exactly. A server
+  without metadata is treated as a 2025-03-26 one.
+- It identifies itself with `client_id` and `client_secret` when given, else its
+  `client_metadata_url` (a Client ID Metadata Document) where the authorization server
+  supports them, else by Dynamic Client Registration.
+- It asks for the challenge's `scope`, else the metadata's `scopes_supported`, plus
+  `offline_access` when offered; runs the authorization code flow with PKCE (S256), `state`,
+  `resource` and the RFC 9207 `iss` check; and authenticates at the token endpoint with
+  `client_secret_basic`, `client_secret_post` or nothing, as registered.
+- A refused token is refreshed; a second refusal checks whether the server moved to another
+  authorization server. A `403` with `insufficient_scope` asks for the extra scopes, at most
+  twice per request.
+- `client_credentials: true` uses that grant instead, for a client acting on its own behalf.
+
 ## A client
 
 `mcp.Client.connect` negotiates 2026-07-28 with `server/discover`, and falls back to
@@ -383,8 +430,8 @@ The client `needs { mcp.ClientIo }`: `std.sys.Host`, `std.tasks.Tasks`, an `mcp.
   and `read_directory(uri)`. Loading reads only the `SKILL.md`, and reading checks each file's
   size and digest against the entry, and a `SKILL.md`'s frontmatter too. A mismatch, or a file
   the entry doesn't list, fails `ClientError.Verification`, and the content must not be used.
-- **Failures:** `mcp.ClientError` is `Transport`, `Rpc { code, message, data }`, `Protocol` or
-  `Verification`.
+- **Failures:** `mcp.ClientError` is `Transport`, `Rpc { code, message, data }`, `Protocol`,
+  `Verification`, `Auth`, or `Unauthorized` (a refusal authorizing didn't fix).
 
 ## stdio
 
@@ -445,7 +492,10 @@ write to standard output; log to standard error.
 
 ## Not yet
 
-- Authorization, on either side. The kit's `auth/*` client scenarios aren't run.
+- In authorization: a browser for interactive consent (the client takes the code from the
+  authorization server's redirect), token verifiers for JWTs and introspection on the server,
+  and the kit's extension scenarios for JWT client authentication, DPoP, enterprise-managed
+  authorization and workload identity.
 - The Events extension.
 - Pagination on the server: lists, `skills/list` and directory reads return one page.
 - Skills whose content is generated (`"resources": "dynamic"`) on the server. The client
@@ -466,6 +516,7 @@ blood check && blood lint
 | `modern_tests.blood` | 2026-07-28: era detection, `_meta`, discovery, caching hints, multi-round input, signed state, headers, `subscriptions/listen`, tasks |
 | `derive_tools_tests.blood` | `@derive(mcp.ToolService)`: schemas, argument decoding, results, failures, `mcp.Ctx` |
 | `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `load_skills` |
+| `auth_tests.blood` | Server authorization: the metadata document, challenges, scopes, audiences, sessions bound to their principal |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, and cancelling by closing the connection |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
