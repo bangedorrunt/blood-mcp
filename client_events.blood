@@ -1,0 +1,361 @@
+/// The Events extension (SEP-3415) on the client: list a server's event types, poll them, follow
+/// a push stream, and subscribe a webhook. `follow_events` receives a subscription's events
+/// whichever way the event type offers them, push first.
+namespace mcp
+
+/// An event type a server lists.
+pub struct mcp.EventDescriptor {
+    pub name: str
+    pub description: str = ""
+    pub delivery: Vec<mcp.Delivery> = []
+    /// JSON text.
+    pub input_schema: str = "{}"
+    pub payload_schema: str = "{}"
+}
+
+/// One `events/poll` answer.
+pub struct mcp.EventPoll {
+    pub events: Vec<mcp.EventOccurrence>
+    /// Where to poll from next.
+    pub cursor: Option<str>
+    pub truncated: bool
+    /// More are ready: poll again at once.
+    pub has_more: bool
+    /// How long the server suggests waiting before the next poll.
+    pub next_poll_ms: u64
+}
+
+/// What a push subscription delivers, in order.
+pub enum mcp.EventSignal {
+    /// The subscription is live from `cursor`: first, and again after a gap (`truncated`).
+    Active { cursor: Option<str>, truncated: bool, heartbeat_ms: u64 }
+    Event { occurrence: mcp.EventOccurrence }
+    /// Nothing new up to `cursor`, which is safe to persist.
+    Heartbeat { cursor: Option<str> }
+    /// A failure that may pass: the subscription stays active.
+    Error { code: i64, message: str, data: str }
+    /// The subscription ended, for example because access was revoked.
+    Terminated { code: i64, message: str, data: str }
+}
+
+/// What `events/subscribe` granted.
+pub struct mcp.WebhookGrant {
+    /// The subscription id, which each delivery carries as `X-MCP-Subscription-Id`.
+    pub id: str
+    /// When it expires unless refreshed (RFC 3339), or `""` for never.
+    pub refresh_before: str
+    pub cursor: Option<str>
+    pub truncated: bool
+    /// The `deliveryStatus` of a refresh, as JSON text, or `""`.
+    pub delivery_status: str = ""
+}
+
+/// Whether the server offers the Events extension.
+pub fn mcp.Client.has_events(c: mcp.Client) -> bool {
+    let caps = std.json.Value.parse(c.capabilities) ?? std.json.Value.Null
+    (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.EVENTS_EXTENSION).is_some()
+}
+
+/// The server's event types (`events/list`, every page).
+pub fn mcp.Client.list_events(mut c: mcp.Client) -> Vec<mcp.EventDescriptor> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let out: Vec<mcp.EventDescriptor> = []
+    let cursor = ""
+    loop {
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+        let r = c.request("events/list", params)?
+        let list = r.get_view("events") ?? fail mcp.ClientError.Protocol { detail: "events/list has no events" }
+        for i in 0..list.len() {
+            let e = list.at_view(i) ?? std.json.Value.Null
+            let modes: Vec<mcp.Delivery> = []
+            let d = e.get_view("delivery") ?? std.json.Value.Null
+            for j in 0..d.len() {
+                // A mode this client doesn't know is skipped: the extension may add more.
+                match (d.at_view(j) ?? std.json.Value.Null).as_str() ?? "" {
+                    "poll" => modes.push(mcp.Delivery.Poll),
+                    "push" => modes.push(mcp.Delivery.Push),
+                    "webhook" => modes.push(mcp.Delivery.Webhook),
+                    _ => (),
+                }
+            }
+            out.push(mcp.EventDescriptor {
+                name: (e.get_view("name") ?? std.json.Value.Null).as_str() ?? "",
+                description: (e.get_view("description") ?? std.json.Value.Null).as_str() ?? "",
+                delivery: modes,
+                input_schema: (e.get_view("inputSchema") ?? std.json.Value.Null).encode(),
+                payload_schema: (e.get_view("payloadSchema") ?? std.json.Value.Null).encode(),
+            })
+        }
+        cursor = (r.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        if cursor.is_empty() { return out }
+    }
+}
+
+/// The subscription members of a request: `name`, `arguments` and `cursor`.
+priv fn mcp.subscription_members(name: str, args: std.json.Value, cursor: Option<str>) -> str {
+    let a = if args.is_null() { "{}" } else { args.encode() }
+    "\"name\":${std.json.encode(name)},\"arguments\":${a},\"cursor\":${mcp.cursor_json(cursor)}"
+}
+
+/// An occurrence as the server sent it.
+pub fn mcp.occurrence_of(v: std.json.Value) -> mcp.EventOccurrence fails { mcp.ClientError } {
+    let id = (v.get_view("eventId") ?? std.json.Value.Null).as_str() ?? fail mcp.ClientError.Protocol { detail: "an event has no eventId" }
+    let data = v.get_view("data") ?? fail mcp.ClientError.Protocol { detail: "an event has no data" }
+    mcp.EventOccurrence {
+        event_id: id,
+        name: (v.get_view("name") ?? std.json.Value.Null).as_str() ?? "",
+        timestamp: (v.get_view("timestamp") ?? std.json.Value.Null).as_str() ?? "",
+        data: data.encode(),
+        cursor: (v.get_view("cursor") ?? std.json.Value.Null).as_str(),
+    }
+}
+
+/// `events/poll`: the events of subscription (`name`, `args`) since `cursor`; `None` starts
+/// from now. `max_events` of `0` leaves the cap to the server.
+pub fn mcp.Client.poll_events(mut c: mcp.Client, name: str, args: std.json.Value, cursor: Option<str>, max_events: u64) -> mcp.EventPoll needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let extra = if max_events > 0 { ",\"maxEvents\":${max_events}" } else { "" }
+    let r = c.request_named("events/poll", "{${mcp.subscription_members(name, args, cursor)}${extra}}", name, std.json.Value.Null)?
+    let list = r.get_view("events") ?? fail mcp.ClientError.Protocol { detail: "events/poll has no events" }
+    let events: Vec<mcp.EventOccurrence> = []
+    for i in 0..list.len() { events.push(mcp.occurrence_of(list.at_view(i) ?? std.json.Value.Null)?) }
+    mcp.EventPoll {
+        events,
+        cursor: (r.get_view("cursor") ?? std.json.Value.Null).as_str(),
+        truncated: (r.get_view("truncated") ?? std.json.Value.Null).as_bool() ?? false,
+        has_more: (r.get_view("hasMore") ?? std.json.Value.Null).as_bool() ?? false,
+        next_poll_ms: (r.get_view("nextPollMs") ?? std.json.Value.Null).as_u64() ?? 0,
+    }
+}
+
+/// The signal an `notifications/events/*` message carries, or `None` for another message.
+pub fn mcp.event_signal(v: std.json.Value) -> Option<mcp.EventSignal> fails { mcp.ClientError } {
+    let method = (v.get_view("method") ?? std.json.Value.Null).as_str() ?? return .None
+    let p = v.get("params") ?? std.json.Value.Null
+    let cursor = (p.get_view("cursor") ?? std.json.Value.Null).as_str()
+    let error = p.get("error") ?? std.json.Value.Null
+    let code = (error.get_view("code") ?? std.json.Value.Null).as_i64() ?? 0
+    let message = (error.get_view("message") ?? std.json.Value.Null).as_str() ?? ""
+    let data = match error.get_view("data") {
+        .Some(d) => d.encode(),
+        .None => "",
+    }
+    let signal = match method {
+        "notifications/events/active" => mcp.EventSignal.Active { cursor, truncated: (p.get_view("truncated") ?? std.json.Value.Null).as_bool() ?? false, heartbeat_ms: (p.get_view("heartbeatMs") ?? std.json.Value.Null).as_u64() ?? 0 },
+        "notifications/events/event" => mcp.EventSignal.Event { occurrence: mcp.occurrence_of(p)? },
+        "notifications/events/heartbeat" => mcp.EventSignal.Heartbeat { cursor },
+        "notifications/events/error" => mcp.EventSignal.Error { code, message, data },
+        "notifications/events/terminated" => mcp.EventSignal.Terminated { code, message, data },
+        _ => return .None,
+    }
+    .Some(signal)
+}
+
+/// Follows push subscription (`name`, `args`) from `cursor` (`None`: from now) with
+/// `events/stream`, handing each signal to `on` until it answers `false`, the stream ends, or
+/// the subscription is terminated (after `on` saw it). A stream with no message for three
+/// heartbeats fails `Transport`, as a dropped one does. An invalid subscription fails with the
+/// server's error.
+pub fn mcp.Client.stream_events(mut c: mcp.Client, name: str, args: std.json.Value, cursor: Option<str>, heartbeat_ms: u64, on: mcp.EventSignal -> bool) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    if !c.is_modern() { fail mcp.ClientError.Protocol { detail: "events/stream needs 2026-07-28" } }
+    let id = c.next_id
+    c.next_id += 1
+    let hb = if heartbeat_ms == 0 { 30_000 } else { heartbeat_ms }
+    let params = "{${mcp.subscription_members(name, args, cursor)},\"heartbeatMs\":${hb},\"_meta\":${request_meta_json(c)}}"
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"events/stream\",\"params\":${params}}"
+    let req = post_request(c, body, "events/stream", name, std.json.Value.Null)?
+    // The heartbeat is the liveness signal: no message for three of them is a dead stream.
+    req = req.with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: c.config.timeout_ms, total_ms: 0, idle_ms: hb * 3 })
+    let outcome = try {
+        let s = http.HttpStream.open(req, stream_config())?
+        defer http.HttpStream.close(move s)
+        let kind = s.header("content-type") ?? ""
+        if !kind.starts_with("text/event-stream") {
+            let answer = s.read_all_bytes()?
+            Option<(u16, str)>.Some((s.status(), std.text.from_utf8_lossy(answer.view_of())))
+        } else {
+            let parser = http.SseParser.new()
+            while s.next_sse(mut parser)? is .Some(event) {
+                let v = (try std.json.Value.parse(event.data)).ok() ?? continue
+                let signal: Option<Option<mcp.EventSignal>> = try mcp.event_signal(v)
+                let .Some(.Some(sig)) = signal else { continue }
+                let ended = sig is .Terminated { .. }
+                if !on(sig) || ended { break }
+            }
+            Option<(u16, str)>.None
+        }
+    }
+    match outcome {
+        .Ok(.Some((status, text))) => mcp.stream_refused(status, text)?,
+        .Ok(.None) => (),
+        .Err(e) => fail mcp.ClientError.Transport { detail: std.text.show(e) },
+    }
+}
+
+/// The error of an `events/stream` the server answered with JSON.
+priv fn mcp.stream_refused(status: u16, text: str) fails { mcp.ClientError } {
+    let v = std.json.Value.parse(text) ?? fail mcp.ClientError.Protocol { detail: "events/stream answered ${status}: ${text}" }
+    let e = v.get_view("error") ?? fail mcp.ClientError.Protocol { detail: "events/stream answered ${status} without a stream" }
+    let data = match e.get_view("data") {
+        .Some(d) => d.encode(),
+        .None => "",
+    }
+    fail mcp.ClientError.Rpc { code: (e.get_view("code") ?? std.json.Value.Null).as_i64() ?? 0, message: (e.get_view("message") ?? std.json.Value.Null).as_str() ?? "", data }
+}
+
+/// `events/subscribe`: has the server POST subscription (`name`, `args`)'s events to `url`,
+/// signed with `secret` (`mcp.new_webhook_secret()`), from `cursor`. `ttl_ms` suggests a
+/// lifetime (`None`: the server's default). Subscribing again with the same name, arguments and
+/// URL refreshes it.
+pub fn mcp.Client.subscribe_webhook(mut c: mcp.Client, name: str, args: std.json.Value, url: str, secret: str, cursor: Option<str>, ttl_ms: Option<u64>) -> mcp.WebhookGrant needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let ttl = match ttl_ms {
+        .Some(t) => ",\"ttlMs\":${t}",
+        .None => "",
+    }
+    let params = "{${mcp.subscription_members(name, args, cursor)},\"delivery\":{\"mode\":\"webhook\",\"url\":${std.json.encode(url)},\"secret\":${std.json.encode(secret)}}${ttl}}"
+    let r = c.request_named("events/subscribe", params, name, std.json.Value.Null)?
+    mcp.WebhookGrant {
+        id: (r.get_view("id") ?? std.json.Value.Null).as_str() ?? fail mcp.ClientError.Protocol { detail: "events/subscribe has no id" },
+        refresh_before: (r.get_view("refreshBefore") ?? std.json.Value.Null).as_str() ?? "",
+        cursor: (r.get_view("cursor") ?? std.json.Value.Null).as_str(),
+        truncated: (r.get_view("truncated") ?? std.json.Value.Null).as_bool() ?? false,
+        delivery_status: match r.get_view("deliveryStatus") {
+            .Some(s) => s.encode(),
+            .None => "",
+        },
+    }
+}
+
+/// `events/unsubscribe`: ends the webhook subscription of `name`, `args` and `url`.
+pub fn mcp.Client.unsubscribe_webhook(mut c: mcp.Client, name: str, args: std.json.Value, url: str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let a = if args.is_null() { "{}" } else { args.encode() }
+    let params = "{\"name\":${std.json.encode(name)},\"arguments\":${a},\"delivery\":{\"url\":${std.json.encode(url)}}}"
+    let _ = c.request_named("events/unsubscribe", params, name, std.json.Value.Null)?
+}
+
+/// A Standard Webhooks secret: `whsec_` and the base64 of 32 random bytes.
+pub fn mcp.new_webhook_secret() -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(32) ?? [0u8; 32].to_vec()
+    "whsec_${std.enc.base64_str(raw.view_of(), .Standard)}"
+}
+
+/// A webhook delivery as received: its Standard Webhooks headers and its raw body.
+pub struct mcp.WebhookDelivery {
+    /// `webhook-id`.
+    pub id: str
+    /// `webhook-timestamp`.
+    pub timestamp: str
+    /// `webhook-signature`.
+    pub signature: str
+    pub body: str
+}
+
+/// Whether a webhook delivery is genuine: one of its signatures verifies with `secret` over its
+/// id, timestamp and raw body, and the timestamp is within five minutes of `now_s` (Unix
+/// seconds).
+pub fn mcp.verify_webhook(secret: str, delivery: mcp.WebhookDelivery, now_s: u64) -> bool {
+    let key = (try mcp.parse_webhook_secret(secret)).ok() ?? return false
+    let ts = std.num.parse_u64(delivery.timestamp) ?? return false
+    if ts + 300 < now_s || ts > now_s + 300 { return false }
+    let want = mcp.webhook_signature([key], delivery.id, ts, delivery.body)
+    for sig in delivery.signature.split(" ") {
+        if std.crypto.ct_eq(std.bytes.of_str(sig).view_of(), std.bytes.of_str(want).view_of()) { return true }
+    }
+    false
+}
+
+/// How `follow_events` receives a subscription's events.
+pub struct mcp.FollowOptions {
+    /// Force a delivery mode; `None` takes push when offered, else poll.
+    pub delivery: Option<mcp.Delivery> = .None
+    /// Where to start; `None` is now.
+    pub cursor: Option<str> = .None
+    /// The heartbeat interval to suggest on push.
+    pub heartbeat_ms: u64 = 30_000
+    /// The shortest wait between polls, whatever the server suggests.
+    pub poll_floor_ms: u64 = 1_000
+    /// How many times in a row a dropped push stream is reconnected before giving up.
+    pub max_reconnects: u64 = 10
+}
+
+/// Receives subscription (`name`, `args`)'s events, handing each signal to `on` until it
+/// answers `false`, by push when the event type offers it (reconnecting a dropped stream from
+/// its last cursor, after a random jitter) or else by poll. Events seen already (by id) are
+/// dropped. A terminated subscription fails with its error, after `on` saw it.
+pub fn mcp.Client.follow_events(mut c: mcp.Client, name: str, args: std.json.Value, options: mcp.FollowOptions, on: mcp.EventSignal -> bool) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let types = c.list_events()?
+    let t = for d in types {
+        if d.name == name { break d.clone() }
+    } else { fail mcp.ClientError.Rpc { code: mcp.NOT_FOUND, message: "Unknown event type", data: "{\"kind\":\"event\"}" } }
+    let push = match options.delivery {
+        .Some(m) => {
+            if !t.delivery.contains(m) || m is .Webhook { fail mcp.ClientError.Rpc { code: mcp.UNSUPPORTED, message: "Unsupported", data: "{\"feature\":\"deliveryMode\",\"value\":\"${m.wire()}\"}" } }
+            m is .Push
+        },
+        .None => t.delivery.contains(mcp.Delivery.Push),
+    }
+    if !push && !t.delivery.contains(mcp.Delivery.Poll) { fail mcp.ClientError.Protocol { detail: "${name} offers neither push nor poll" } }
+    let cursor = options.cursor.clone()
+    let seen: Vec<str> = []
+    let stop = false
+    let ended: Option<mcp.ClientError> = .None
+    if push {
+        let drops = 0u64
+        loop {
+            let from = cursor.clone()
+            let got = try c.stream_events(name, args, from, options.heartbeat_ms, { sig =>
+                let keep = match sig {
+                    .Active { cursor: at, .. } => {
+                        cursor = at.clone()
+                        on(sig)
+                    },
+                    .Event { occurrence } => {
+                        cursor = occurrence.cursor.clone()
+                        if seen.contains(occurrence.event_id) { true } else {
+                            seen.push(occurrence.event_id.clone())
+                            if seen.len() > 1_000 { seen = seen[500..seen.len()].to_vec() }
+                            on(sig)
+                        }
+                    },
+                    .Heartbeat { cursor: at } => {
+                        cursor = at.clone()
+                        on(sig)
+                    },
+                    .Terminated { code, message, data } => {
+                        ended = .Some(mcp.ClientError.Rpc { code, message: message.clone(), data: data.clone() })
+                        let _ = on(sig)
+                        false
+                    },
+                    _ => on(sig),
+                }
+                if !keep { stop = true }
+                drops = 0
+                keep
+            })
+            if ended is .Some(e) { fail e.clone() }
+            if stop { return }
+            match got {
+                .Ok(_) => (),
+                .Err(e) => {
+                    if !(e is .Transport { .. }) { fail e }
+                },
+            }
+            drops += 1
+            if drops > options.max_reconnects { fail mcp.ClientError.Transport { detail: "the push stream kept dropping" } }
+            let r = std.sys.Random.bytes(2) ?? [0u8, 0u8].to_vec()
+            let jitter = (r[0].to_u64() * 256 + r[1].to_u64()) % 1_000
+            std.sys.Clock.sleep(std.time.millis((500 + jitter).to_i64()))
+        }
+    }
+    loop {
+        let r = c.poll_events(name, args, cursor, 0)?
+        cursor = r.cursor.clone()
+        for o in r.events {
+            if seen.contains(o.event_id) { continue }
+            seen.push(o.event_id.clone())
+            if seen.len() > 1_000 { seen = seen[500..seen.len()].to_vec() }
+            if !on(mcp.EventSignal.Event { occurrence: o.clone() }) { return }
+        }
+        if r.has_more { continue }
+        let wait = if r.next_poll_ms > options.poll_floor_ms { r.next_poll_ms } else { options.poll_floor_ms }
+        std.sys.Clock.sleep(std.time.millis(wait.to_i64()))
+    }
+}

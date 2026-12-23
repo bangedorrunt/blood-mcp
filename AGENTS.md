@@ -18,7 +18,8 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 
 ## Testing
 
-- `blood test` runs everything. The Docker-backed tests (`conformance_tests.blood`, `python_sdk_tests.blood`, `ts_sdk_tests.blood`) return early without a daemon.
+- `blood test` runs everything. The Docker-backed tests (`conformance_tests.blood`, `python_sdk_tests.blood`, `ts_sdk_tests.blood`, `events_interop_tests.blood`) return early without a daemon.
+- The conformance kit has no Events scenarios: Events are validated by `events_*tests.blood`, `webhook_tests.blood`, `client_events_tests.blood`, and the other SDKs' Events clients in `events_interop_tests.blood` and `ts_sdk_tests.blood`. The interop probes in `fixtures/events-interop` are zio-http-mcp's.
 - The conformance kit versions are `KIT_VERSION` (2025-11-25) and `MODERN_KIT_VERSION` (2026-07-28, extensions) in `conformance_tests.blood`; each image is `blood-mcp-conformance:<version>`, built on first use. Fixture names are fixed by the kit: read a scenario's source in the kit before changing one.
 - Extension scenarios (`tasks-*`, `sep-2640-*`) run only with `--force`; the tests name each one.
 - `client_conformance_tests.blood` runs the kit's client scenarios with `npx` when `MCP_CONFORMANCE_CLIENT` names a client built with `blood build mcp.conformance_client.main`.

@@ -328,3 +328,60 @@ test "readme: embedded files are the files read from disk" {
         assert mcp.embed.check(["fixtures/skills", "fixtures/apps"], "mcp.assets", "assets.blood")?
     }
 }
+
+@derive(Copy, std.Json, mcp.JsonSchema)
+priv struct Tick {
+    second: u64
+}
+
+priv layer Ticks: mcp.Events needs { std.sys.Clock } {
+    fn list() -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "clock.tick", description: "Fires every second", payload_schema: Tick.json_schema(), poll_ms: 1_000, check_ms: 1_000 }]
+    }
+    fn validate(name: str, _arguments: std.json.Value) fails { mcp.EventError } {
+        if name != "clock.tick" { fail mcp.EventError.NotFound }
+    }
+    fn check(req: mcp.EventRequest) -> mcp.EventBatch fails { mcp.EventError } {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+        let .Some(c) = req.cursor else { return mcp.EventBatch { cursor: .Some("${now}") } }
+        let from = std.num.parse_u64(c) ?? fail mcp.EventError.InvalidParams { message: "not a clock.tick cursor" }
+        let events: Vec<mcp.EventEmit> = []
+        for s in from + 1..now + 1 {
+            events.push(mcp.EventEmit { data: std.json.encode(Tick { second: s }), event_id: "${s}" })
+        }
+        mcp.EventBatch { events, cursor: .Some("${now}") }
+    }
+}
+
+test "readme: an event type read with a check function, followed by the client" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, Ticks, mcp.Webhooks.Memory(mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }) } {
+        let config = mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
+        assert config.min_ttl_ms == 60_000
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://localhost:${port}/mcp"
+        let r = scope {
+            let server = fork { mcp.serve_http(greeter(), mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            provide { mcp.InputHandler.None, http.TlsNone, http.DnsLookup } {
+                try {
+                    let c = mcp.Client.connect(mcp.ClientConfig { url: url.clone() })?
+                    defer c.close()
+                    let listed = c.list_events()?
+                    let ticks: Vec<str> = []
+                    c.follow_events("clock.tick", std.json.Value.Null, mcp.FollowOptions {}, { sig =>
+                        if sig is .Event { occurrence } { ticks.push(occurrence.event_id.clone()) }
+                        ticks.len() < 2
+                    })?
+                    (listed, ticks)
+                }
+            }
+        }
+        let .Ok((listed, ticks)) = r else { return assert false }
+        assert listed.len() == 1
+        assert listed[0].delivery.len() == 3
+        assert ticks.len() == 2
+        assert (std.num.parse_u64(ticks[1]) ?? 0) == (std.num.parse_u64(ticks[0]) ?? 0) + 1
+    }
+}

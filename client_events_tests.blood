@@ -1,0 +1,113 @@
+namespace mcp
+
+/// What the Events client saw of this server, one line per step.
+priv fn events_session(port: u16, hook_url: str) -> Vec<str> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: "http://localhost:${port}/mcp", capabilities: "{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}" })?
+    defer c.close()
+    let out: Vec<str> = ["has ${c.has_events()}"]
+    for d in c.list_events()? {
+        out.push("type ${d.name} ${std.text.join(d.delivery.map { m => m.wire() }, ",")}")
+    }
+    let args = std.json.Value.parse("{\"every_ms\":100}") ?? std.json.Value.Null
+    let start = c.poll_events("clock.tick", args, .None, 0)?
+    out.push("poll from now ${start.events.len()} next ${start.next_poll_ms}")
+    let from = std.num.parse_u64(start.cursor.clone() ?? "") ?? 0
+    let back = c.poll_events("clock.tick", args, .Some("${from - 3}"), 2)?
+    out.push("poll back ${back.events.len()} more ${back.has_more} first ${back.events[0].event_id == "${from - 2}"}")
+    // Push: confirmed, then events in order.
+    let ticks: Vec<u64> = []
+    let active = false
+    c.stream_events("clock.tick", args, .None, 1_000, { sig =>
+        match sig {
+            .Active { .. } => {
+                active = true
+                true
+            },
+            .Event { occurrence } => {
+                ticks.push(std.num.parse_u64(occurrence.event_id) ?? 0)
+                ticks.len() < 3
+            },
+            _ => true,
+        }
+    })?
+    out.push("push active ${active} events ${ticks.len()} consecutive ${ticks[1] == ticks[0] + 1 && ticks[2] == ticks[1] + 1}")
+    // follow_events: push first, resuming from a cursor.
+    let followed: Vec<u64> = []
+    c.follow_events("clock.tick", args, mcp.FollowOptions { cursor: .Some("${ticks[0]}") }, { sig =>
+        if sig is .Event { occurrence } { followed.push(std.num.parse_u64(occurrence.event_id) ?? 0) }
+        followed.len() < 2
+    })?
+    out.push("follow push resumed ${followed[0] == ticks[0] + 1}")
+    let polled: Vec<u64> = []
+    c.follow_events("clock.tick", args, mcp.FollowOptions { delivery: .Some(mcp.Delivery.Poll), cursor: .Some("${ticks[0]}"), poll_floor_ms: 100 }, { sig =>
+        if sig is .Event { occurrence } { polled.push(std.num.parse_u64(occurrence.event_id) ?? 0) }
+        polled.len() < 2
+    })?
+    out.push("follow poll resumed ${polled[0] == ticks[0] + 1}")
+    // A revoked subscription ends, with its error.
+    let revoked = try c.follow_events("test.revoked", std.json.Value.Null, mcp.FollowOptions {}, { _ => true })
+    out.push("revoked ${match revoked { .Err(mcp.ClientError.Rpc { code, .. }) => code, _ => 0 }}")
+    let unknown = try c.poll_events("nope", std.json.Value.Null, .None, 0)
+    out.push("unknown ${match unknown { .Err(mcp.ClientError.Rpc { code, .. }) => code, _ => 0 }}")
+    // Webhook: subscribe, refresh, unsubscribe.
+    let secret = HOOK_SECRET
+    let grant = c.subscribe_webhook("clock.tick", args, hook_url, secret, .None, .Some(120_000))?
+    let again = c.subscribe_webhook("clock.tick", args, hook_url, secret, grant.cursor, .Some(120_000))?
+    out.push("webhook ${grant.id.starts_with("sub_")} same ${grant.id == again.id} status ${!again.delivery_status.is_empty()}")
+    c.unsubscribe_webhook("clock.tick", args, hook_url)?
+    let gone = try c.unsubscribe_webhook("clock.tick", args, hook_url)
+    out.push("unsubscribed ${match gone { .Err(mcp.ClientError.Rpc { code, .. }) => code, _ => 0 }}")
+    out
+}
+
+test "events client: lists, polls, follows by push and poll, and subscribes a webhook" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (hooks, hook_port) = hook_listener()?
+        defer std.sys.Net.close_quiet(move hooks)
+        let secret = mcp.parse_webhook_secret(HOOK_SECRET)?
+        let r = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 8 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let receiver = fork { receive_hooks(hooks, secret, true, 0, 1_000, 30_000) }
+            defer std.tasks.Task.cancel(move receiver)
+            provide { mcp.client_tests.Answers, http.TlsNone, http.DnsLookup } { try events_session(port, "http://127.0.0.1:${hook_port}/in") }
+        }
+        let seen = match r {
+            .Ok(s) => s,
+            .Err(e) => {
+                let _ = dbg(std.text.show(e))
+                return assert false
+            },
+        }
+        let _ = dbg(seen.clone())
+        let expected: Vec<str> = [
+            "has true",
+            "type clock.tick poll,push,webhook",
+            "type test.flaky poll,push,webhook",
+            "type test.revoked poll,push,webhook",
+            "type test.push_only push",
+            "poll from now 0 next 1000",
+            "poll back 2 more true first true",
+            "push active true events 3 consecutive true",
+            "follow push resumed true",
+            "follow poll resumed true",
+            "revoked -32024",
+            "unknown -32023",
+            "webhook true same true status true",
+            "unsubscribed -32023",
+        ]
+        assert seen == expected
+    }
+}
+
+test "events client: a delivery verifies with its secret, fresh and unaltered" {
+    let sig = "v1,g0hM9SsE+OTPJTGt/tmIKtSyZlE3uFJELVlNIOLJ1OE="
+    let body = "{\"test\": 2432232314}"
+    assert mcp.verify_webhook(HOOK_SECRET, mcp.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: "v1,bad ${sig}", body: body.clone() }, 1614265330 + 60)
+    assert !mcp.verify_webhook(HOOK_SECRET, mcp.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: sig.clone(), body: body.clone() }, 1614265330 + 600)
+    assert !mcp.verify_webhook(HOOK_SECRET, mcp.WebhookDelivery { id: "msg_p5jXN8AQM9LWM0D4loKWxJek", timestamp: "1614265330", signature: sig.clone(), body: "{\"test\": 2432232315}" }, 1614265330)
+    assert !mcp.verify_webhook(HOOK_SECRET, mcp.WebhookDelivery { id: "msg_other", timestamp: "1614265330", signature: sig.clone(), body: body.clone() }, 1614265330)
+}

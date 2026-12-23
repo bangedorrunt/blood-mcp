@@ -66,20 +66,16 @@ pub layer mcp.EventBuffer.Memory(max_age_ms: u64, max_events: u64): mcp.EventBuf
             }
             let events: Vec<mcp.EventEmit> = []
             let last = start
-            let more = false
-            for b in s.entries {
+            let more = for b in s.entries {
                 if b.seq <= start { continue }
-                if events.len() >= req.max_events {
-                    more = true
-                    break
-                }
+                if events.len() >= req.max_events { break true }
                 last = b.seq
                 if b.name != req.name { continue }
                 if b.at_ms < floor { continue }
                 let e = b.emit.clone()
                 e.cursor = .Some("${epoch}:${b.seq}")
                 events.push(e)
-            }
+            } else { false }
             let skipped_by_age = floor > 0 && {
                 let any = false
                 for b in s.entries {

@@ -375,6 +375,153 @@ let read = mcp.app_contents("ui://weather/view.html", "<!doctype html><title>Wea
 Tools, resources, contents and tool results all carry `_meta` as JSON text in their `meta`
 field.
 
+## Events
+
+[Events](https://github.com/modelcontextprotocol/modelcontextprotocol/blob/main/seps/3415-events-extension.md)
+(`io.modelcontextprotocol/events`, SEP-3415) let a client subscribe to things that happen
+upstream, such as a new incident or a push to a repository, and get an event for each. The
+extension is defined for 2026-07-28. A server lists its event types and reads their events in
+an `mcp.Events` layer. The check function, `check`, gets a subscription's arguments and cursor
+and answers the events since the cursor and the position after them. With no cursor it answers
+the current position and no events ("start from now"). The cursor is opaque to clients, so it
+can be the upstream's own position:
+
+```blood
+@derive(Copy, std.Json, mcp.JsonSchema)
+priv struct Tick {
+    second: u64
+}
+
+priv layer Ticks: mcp.Events needs { std.sys.Clock } {
+    fn list() -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "clock.tick", description: "Fires every second", payload_schema: Tick.json_schema(), poll_ms: 1_000, check_ms: 1_000 }]
+    }
+    fn validate(name: str, _arguments: std.json.Value) fails { mcp.EventError } {
+        if name != "clock.tick" { fail mcp.EventError.NotFound }
+    }
+    fn check(req: mcp.EventRequest) -> mcp.EventBatch fails { mcp.EventError } {
+        let now = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+        let .Some(c) = req.cursor else { return mcp.EventBatch { cursor: .Some("${now}") } }
+        let from = std.num.parse_u64(c) ?? fail mcp.EventError.InvalidParams { message: "not a clock.tick cursor" }
+        let events: Vec<mcp.EventEmit> = []
+        for s in from + 1..now + 1 {
+            events.push(mcp.EventEmit { data: std.json.encode(Tick { second: s }), event_id: "${s}" })
+        }
+        mcp.EventBatch { events, cursor: .Some("${now}") }
+    }
+}
+```
+
+The server declares the extension in `server/discover` and serves `events/list`, poll
+(`events/poll`) and push (`events/stream`) for each event type:
+
+- **Poll** calls `check` directly; the result suggests `nextPollMs` from `poll_ms`.
+- **Push** checks every `check_ms`, sooner while the batch says `has_more`. The stream starts
+  with `notifications/events/active`, sends a heartbeat with the current cursor every
+  `Server.event_heartbeat_ms` (30 s; the client may ask for 1 s to 5 min), and ends when the
+  client closes it. Each push stream holds an HTTP worker while it's open.
+- **Failures:** `mcp.EventError` is `InvalidParams` (`-32602`), `NotFound` (`-32023`),
+  `Forbidden` (`-32024`), `ResourceExhausted` (`-32025`), `Unsupported` (`-32026`), and two that
+  may pass: `Upstream` (`-32603`) and `Failed { code, ... }`. On a poll each is a JSON-RPC
+  error. A push stream reports the two that may pass (`notifications/events/error`) and goes
+  on; the others end it (`notifications/events/terminated`). `mcp.event_args<T>(arguments)`
+  decodes the arguments, failing `InvalidParams`.
+- **Each event** gets the event type's name, a random `eventId` unless the upstream gave one,
+  `now` as its `timestamp` unless it has one, and as its `cursor` its own, else the batch's
+  for the last event and the one read from for the others.
+- **Routing headers:** over HTTP, the events methods that name an event type need `Mcp-Name`
+  (`400` `-32020` otherwise).
+
+For an upstream with no history to read, such as webhooks or a message bus, emit events into
+`mcp.EventBuffer.Memory(max_age_ms, max_events)` with `mcp.EventBuffer.emit(name, event)`, and
+answer `check` with `mcp.EventBuffer.read(req)`, filtering the events by the arguments. Its
+cursors don't survive a restart: a client resuming with an older one is told `truncated`.
+
+### Webhook delivery
+
+Provide `mcp.Webhooks.Memory(config)` instead of `mcp.Webhooks.None` and the server serves
+`events/subscribe` and `events/unsubscribe` too, for the event types whose `delivery` lists
+`.Webhook` (the default). A client subscribes with an `https` callback URL and a Standard
+Webhooks secret (`whsec_` and the base64 of 24 to 64 bytes), and the server POSTs each event
+to it, signed (`webhook-id`, `webhook-timestamp`, `webhook-signature`), with
+`X-MCP-Subscription-Id`. `mcp.serve_http` runs the deliveries on `config.workers` workers of
+its own.
+
+```blood
+let config = mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
+```
+
+- **Authenticated callers only.** A subscription belongs to the caller's principal, so
+  `events/subscribe` without one is `Forbidden` (`-32024`): serve with `serve_http_auth`.
+  `anonymous: true` accepts callers without one, which SEP-3415 forbids. They all share one
+  owner, so anyone who knows a subscription's URL, event name and arguments can unsubscribe
+  it, and every new anonymous subscription is verified.
+- **Identity.** The id is derived from the owner, URL, event name and arguments (compared as
+  canonical JSON), so subscribing again refreshes it: a new lifetime, a new secret (the old one
+  still signs for `secret_grace_ms`), and a `deliveryStatus` in the result.
+- **Lifetime.** The client's `ttlMs` is clamped to `min_ttl_ms` and `max_ttl_ms`; without one
+  it gets `default_ttl_ms`. Subscriptions are kept in memory, so no-expiry (`ttlMs: null`) gets
+  `max_ttl_ms`. After a restart a client's next refresh resubscribes it from its cursor.
+- **Verification.** Before the first delivery to a URL for a principal, the server POSTs a
+  `verification` envelope and expects its `challenge` echoed back, otherwise
+  `CallbackEndpointError` (`-32027`). `pre_verified` lists URL prefixes that skip it. At most
+  `verifications_per_host` (10) a minute go to one host.
+- **Targets.** Callback URLs must be `https`, and the address a host resolves to must be
+  global: it's checked when connecting, at every delivery, and redirects aren't followed.
+  `allow_http` and `allow_private` lift these for tests.
+- **Delivery.** Each subscription's messages go out in order, one at a time. A failed one is
+  retried after each of `retry_delays_ms`, then given up on; `410` and `413` aren't retried,
+  and an event over 256 KiB goes as a `gap`. A body's `cursor` is safe to persist. A
+  subscription whose endpoint failed `suspend_failure_pct` (95) percent of at least
+  `suspend_min_attempts` (100) POSTs in `suspend_window_ms` (an hour) is suspended; one POST
+  probes it every `probe_after_ms`, and a refresh resumes it. A subscription the check function
+  ends gets a `terminated` envelope.
+- **Limits.** `max_subscriptions` in all and `max_per_url` per owner and URL, past which
+  `events/subscribe` is `ResourceExhausted` (`-32025`).
+- `mcp.Webhooks.list()` describes the live subscriptions without their URLs, secrets or
+  arguments, for a health page.
+
+### Known clients
+
+By default every client gets SEP-3415. No client known (December 2026) follows it in full, so
+`Server.events_compatibility = .KnownClients` adds the workarounds they need:
+
+- ChatGPT implements an earlier draft. A client that calls itself `openai-mcp` (its
+  `clientInfo.name` or `User-Agent`) and doesn't declare the extension gets its dialect: Events
+  on 2025 sessions too (`events/list`, `events/subscribe`, `events/unsubscribe`), `-32015` for
+  `CallbackEndpointError`, `events/list` offering webhook delivery alone (and leaving out event
+  types without it), and no `gap` or `terminated` envelopes.
+- `capabilities.events` next to the extension on 2026-07-28 (and on ChatGPT's 2025 sessions):
+  ChatGPT and `@ai-sdk/mcp` 2.0 read only it.
+- The event's `eventId` as its `webhook-id`, rather than a fresh id per message, for a client
+  that doesn't declare the extension and for `@tanstack/ai-mcp` 1.3, which does.
+- The events methods without `Mcp-Name`, which clients on the MCP TypeScript SDK 2.4
+  (`@mastra/mcp` 2.10, `@ai-sdk/mcp` 2.0) don't send. One that doesn't match is still refused.
+
+`events_interop_tests.blood` checks the AI SDK, TanStack AI and Mastra end to end with
+`KnownClients`, and the Python SDK's Events client (python-sdk PR 3822) with the default.
+`ts_sdk_tests.blood` checks the TypeScript SDK's Events client by poll, push and webhook.
+
+### On the client
+
+```blood
+let ticks: Vec<str> = []
+c.follow_events("clock.tick", std.json.Value.Null, mcp.FollowOptions {}, { sig =>
+    if sig is .Event { occurrence } { ticks.push(occurrence.event_id.clone()) }
+    ticks.len() < 2
+})?
+```
+
+`follow_events` receives a subscription's events whichever way the event type offers them,
+push first, until the callback answers `false`. It reconnects a dropped push stream from its
+last cursor after a random jitter, treats a stream with no message for three heartbeats as
+dropped, drops repeated event ids, and fails with the server's error when the subscription is
+terminated. `FollowOptions.delivery` forces a mode and `cursor` resumes. The protocol's own
+requests are `list_events`, `poll_events`, `stream_events`, `subscribe_webhook` and
+`unsubscribe_webhook`. A webhook receiver checks each delivery with
+`mcp.verify_webhook(secret, mcp.WebhookDelivery { id, timestamp, signature, body }, now_s)`, and
+`mcp.new_webhook_secret()` makes a secret.
+
 ## Authorization
 
 ### On the server
@@ -576,7 +723,8 @@ write to standard output; log to standard error.
 - In authorization: a browser for interactive consent (the client takes the code from the
   authorization server's redirect), and the kit's extension scenarios for JWT client
   authentication, DPoP, enterprise-managed authorization and workload identity.
-- The Events extension.
+- In Events: push over stdio, a durable webhook store, `notifications/events/list_changed`,
+  the receiver well-known document, and the client's own webhook receiver.
 - Pagination on the server: lists, `skills/list` and directory reads return one page.
 - Skills whose content is generated (`"resources": "dynamic"`) on the server. The client
   accepts them, with nothing to verify.
@@ -597,13 +745,18 @@ blood check && blood lint
 | `derive_tools_tests.blood` | `@derive(mcp.ToolService)`: schemas, argument decoding, results, failures, `mcp.Ctx` |
 | `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `read_assets`, `load_skills`, embedding (`assets.blood` is current) |
 | `auth_tests.blood` | Server authorization: the metadata document, challenges, scopes, audiences, sessions bound to their principal |
+| `events_tests.blood`, `event_buffer_tests.blood` | Events: listing, poll, push streams, heartbeats, errors, the event buffer |
+| `webhook_tests.blood` | Webhook delivery: secrets, URLs, signatures (Standard Webhooks' vector), TTLs, verification, retries, refresh, unsubscribe, termination |
+| `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
+| `client_events_tests.blood` | The Events client against this server |
+| `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, and cancelling by closing the connection |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
 | `readme_tests.blood` | The examples in this README |
 | `conformance_tests.blood` | The conformance kit in Docker: 2025-11-25, `server-sse-polling`, 2026-07-28, Tasks, Skills |
 | `client_conformance_tests.blood` | The kit's client scenarios, run with `npx` on the host |
-| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions, Skills and MCP Apps included |
+| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions, Skills, MCP Apps and Events included |
 | `apps_tests.blood` | MCP Apps metadata on tools, resources and contents |
 | `python_sdk_tests.blood` | The Python SDK in Docker: its client against the fixtures and a derived service (the SDK checks structured content against the output schema), and this client against its server, elicitation and sampling included |
 

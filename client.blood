@@ -295,7 +295,7 @@ pub fn mcp.Client.request(mut c: mcp.Client, method: str, params: str) -> std.js
 
 /// `request`, for a method that names something: `name` becomes `Mcp-Name`, and for a tool
 /// call, `args` feeds the `Mcp-Param-*` headers.
-priv fn mcp.Client.request_named(mut c: mcp.Client, method: str, params: str, name: str, args: std.json.Value) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+pub fn mcp.Client.request_named(mut c: mcp.Client, method: str, params: str, name: str, args: std.json.Value) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
     if !c.is_modern() { return c.request_legacy(method, params)? }
     let base = params.clone()
     let retried_header = false
