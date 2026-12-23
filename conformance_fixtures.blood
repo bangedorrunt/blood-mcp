@@ -373,7 +373,23 @@ pub fn mcp.conformance.server() -> mcp.Server {
         list_changed: true,
         tasks: true,
         deferred_task_tools: ["test_tool_with_task"],
+        // The `sep-2640-skills-*` scenarios read the first skill's directory and need a
+        // subdirectory in it.
+        skills: (try mcp.conformance.skills()).ok() ?? [],
     }
+}
+
+/// The skills the fixtures serve.
+pub fn mcp.conformance.skills() -> Vec<mcp.Skill> fails { mcp.SkillError } {
+    let greeting = mcp.skill("skill://local-greeting", [
+        mcp.SkillFile.text("SKILL.md", "---\nname: local-greeting\ndescription: Greets the user in the house style.\nlicense: MIT\nmetadata:\n  version: \"1\"\n---\n\n# Local greeting\n\nRead [the tone guide](references/tone.md) and greet the user with it.\n"),
+        mcp.SkillFile.text("references/tone.md", "# Tone\n\nWarm, brief, and never more than one exclamation mark.\n"),
+    ])?
+    let notes = mcp.skill("skill://blood-mcp/release-notes", [
+        mcp.SkillFile.text("SKILL.md", "---\nname: release-notes\ndescription: Drafts release notes from the commits since the last tag.\n---\n\nRun `scripts/collect.sh` and group what it prints by area.\n"),
+        mcp.SkillFile.text("scripts/collect.sh", "#!/bin/sh\ngit log --oneline \"$$(git describe --tags --abbrev=0)..HEAD\"\n"),
+    ])?
+    [greeting, notes]
 }
 
 /// Serves the fixtures on `127.0.0.1:$PORT` (default 3000) until killed, so the conformance kit

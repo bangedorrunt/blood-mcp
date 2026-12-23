@@ -102,3 +102,22 @@ test "conformance: the Tasks extension scenarios pass" {
         }
     }
 }
+
+/// The Skills extension's server scenarios (SEP-2640), graded on both revisions.
+const SKILL_SCENARIOS: [str; 3] = ["sep-2640-skills-enumeration", "sep-2640-skills-manifest", "sep-2640-skills-directory"]
+
+@timeout(ms: 1800000)
+test "conformance: the Skills extension scenarios pass" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        if !testcontainers.available() { return }
+        ensure_kit_image(MODERN_KIT_VERSION)?
+        for version in ["2025-11-25", "2026-07-28"] {
+            for scenario in SKILL_SCENARIOS {
+                let (code, output) = grade(MODERN_KIT_VERSION, ["--scenario", scenario.clone(), "--force", "--spec-version", version.clone()])?
+                if code != 0 || !output.contains(", 0 failed, 0 warnings") { let _ = dbg(output.clone()) }
+                assert code == 0
+                assert output.contains(", 0 failed, 0 warnings")
+            }
+        }
+    }
+}

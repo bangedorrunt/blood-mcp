@@ -1,0 +1,377 @@
+/// The Skills extension (`io.modelcontextprotocol/skills`, SEP-2640): a server publishes Agent
+/// Skills as resources, one per file, and answers `skills/list`, `skills/get` and
+/// `resources/directory/read`.
+///
+/// Build each skill with `mcp.skill` (or load a directory of them with `mcp.load_skills`) and
+/// put them in `mcp.Server.skills`. The server then declares the extension with
+/// `directoryRead: true`, lists every skill file in `resources/list`, and serves them from
+/// `resources/read`, ahead of the `mcp.Resources` layer.
+namespace mcp
+
+pub const mcp.SKILLS_EXTENSION: str = "io.modelcontextprotocol/skills"
+/// The extension's per-skill limits: files, and their total size in bytes.
+pub const mcp.SKILL_MAX_FILES: u64 = 512
+pub const mcp.SKILL_MAX_BYTES: u64 = 16_777_216
+
+/// The `mimeType` of a directory resource.
+pub const mcp.DIRECTORY_MIME_TYPE: str = "inode/directory"
+
+/// Why a skill can't be served.
+pub struct mcp.SkillError {
+    pub message: str
+}
+
+/// One file of a skill: its path from the skill's root (`/`-separated) and its raw bytes.
+pub struct mcp.SkillFile {
+    pub path: str
+    pub content: Vec<u8>
+    /// Empty: chosen from the file's extension.
+    pub mime_type: str = ""
+}
+
+/// A text file of a skill.
+pub fn mcp.SkillFile.text(path: str, text: str) -> mcp.SkillFile {
+    mcp.SkillFile { path: path.clone(), content: std.bytes.of_str(text) }
+}
+
+/// A skill, checked: its files are served under `root`.
+pub struct mcp.Skill {
+    /// The skill's directory URI, without a trailing slash, e.g. `skill://acme/billing/refunds`.
+    pub root: str
+    /// The `SKILL.md` frontmatter as a JSON object (JSON text).
+    pub frontmatter: str
+    pub name: str
+    pub description: str
+    pub files: Vec<mcp.SkillFile>
+}
+
+/// The URI of the skill's `SKILL.md`.
+pub fn mcp.Skill.uri(s: mcp.Skill) -> str { "${s.root}/SKILL.md" }
+
+/// Checks a skill and parses its `SKILL.md` frontmatter. `root` is its directory URI (for
+/// example `skill://git-workflow`); its last segment must be the frontmatter `name`.
+pub fn mcp.skill(root: str, files: Vec<mcp.SkillFile>) -> mcp.Skill fails { mcp.SkillError } {
+    mcp.check_skill_root(root)?
+    let seen: Set<str> = Set.new()
+    let total: u64 = 0
+    let manifest = ""
+    for f in files {
+        mcp.check_skill_path(f.path)?
+        if !seen.insert(f.path.clone()) { fail mcp.SkillError { message: "${root}: ${f.path} is listed twice" } }
+        total += f.content.len()
+        if f.path == "SKILL.md" {
+            manifest = std.text.from_utf8_slice(f.content) catch {
+                std.Malformed { .. } => fail mcp.SkillError { message: "${root}/SKILL.md is not UTF-8" },
+            }
+        }
+    }
+    if !seen.contains("SKILL.md") { fail mcp.SkillError { message: "${root} has no SKILL.md" } }
+    if files.len() > mcp.SKILL_MAX_FILES { fail mcp.SkillError { message: "${root} has ${files.len()} files; the limit is ${mcp.SKILL_MAX_FILES}" } }
+    if total > mcp.SKILL_MAX_BYTES { fail mcp.SkillError { message: "${root} holds ${total} bytes; the limit is ${mcp.SKILL_MAX_BYTES}" } }
+    let frontmatter = mcp.skill_frontmatter(manifest) catch {
+        mcp.SkillError { message } => fail mcp.SkillError { message: "${root}/SKILL.md: ${message}" },
+    }
+    let fm = std.json.Value.parse(frontmatter) catch {
+        std.json.Bad { .. } => fail mcp.SkillError { message: "${root}/SKILL.md: the frontmatter doesn't convert to JSON" },
+    }
+    let name = (fm.get_view("name") ?? std.json.Value.Null).as_str() ?? fail mcp.SkillError { message: "${root}/SKILL.md: the frontmatter has no name" }
+    mcp.check_skill_name(name) catch {
+        mcp.SkillError { message } => fail mcp.SkillError { message: "${root}/SKILL.md: ${message}" },
+    }
+    let description = (fm.get_view("description") ?? std.json.Value.Null).as_str() ?? ""
+    if description.trim().is_empty() { fail mcp.SkillError { message: "${root}/SKILL.md: the frontmatter has no description" } }
+    let chars: u64 = 0
+    for _ in description.chars() { chars += 1 }
+    if chars > 1024 { fail mcp.SkillError { message: "${root}/SKILL.md: the description is longer than 1024 characters" } }
+    if mcp.last_segment(root) != name { fail mcp.SkillError { message: "${root}: the last path segment must be the skill's name, ${name}" } }
+    mcp.Skill { root: root.clone(), frontmatter, name, description, files: files.clone() }
+}
+
+/// Loads every skill under directory `dir`: each directory holding a `SKILL.md` is a skill,
+/// served at `prefix` plus its path from `dir` (`prefix` is usually `"skill://"`). A skill's
+/// files are everything beneath it, nested skills included. Hidden files are left out.
+pub fn mcp.load_skills(dir: str, prefix: str) -> Vec<mcp.Skill> needs { std.sys.Fs } fails { mcp.SkillError, std.sys.IoError } {
+    let skill_dirs: Vec<str> = []
+    mcp.find_skill_dirs(dir, "", mut skill_dirs, 0)?
+    let out: Vec<mcp.Skill> = []
+    for rel in skill_dirs {
+        let files: Vec<mcp.SkillFile> = []
+        mcp.collect_skill_files("${dir}/${rel}", "", mut files, 0)?
+        out.push(mcp.skill("${prefix}${rel}", files)?)
+    }
+    out
+}
+
+priv fn mcp.find_skill_dirs(base: str, rel: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 16 { return }
+    let here = if rel.is_empty() { base.clone() } else { "${base}/${rel}" }
+    for e in std.sys.Fs.list(here)? {
+        if e.hidden || e.name.starts_with(".") || !(e.kind is .Dir) { continue }
+        let child = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        if std.sys.Fs.exists("${base}/${child}/SKILL.md")? { out.push(child.clone()) }
+        mcp.find_skill_dirs(base, child, mut out, depth + 1)?
+    }
+}
+
+priv fn mcp.collect_skill_files(dir: str, rel: str, mut out: Vec<mcp.SkillFile>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if depth > 16 { return }
+    let here = if rel.is_empty() { dir.clone() } else { "${dir}/${rel}" }
+    for e in std.sys.Fs.list(here)? {
+        if e.hidden || e.name.starts_with(".") { continue }
+        let path = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind is .Dir {
+            mcp.collect_skill_files(dir, path, mut out, depth + 1)?
+        } else if e.kind is .File {
+            out.push(mcp.SkillFile { path: path.clone(), content: std.sys.Fs.read("${dir}/${path}")? })
+        }
+    }
+}
+
+/// A skill name per the Agent Skills specification: 1 to 64 lowercase letters, digits and
+/// hyphens, with no hyphen first, last or doubled.
+pub fn mcp.check_skill_name(name: str) fails { mcp.SkillError } {
+    if name.is_empty() || name.len() > 64 { fail mcp.SkillError { message: "the name must be 1 to 64 characters" } }
+    if name.starts_with("-") || name.ends_with("-") || name.contains("--") {
+        fail mcp.SkillError { message: "the name ${name} can't start or end with a hyphen or hold two in a row" }
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') {
+            fail mcp.SkillError { message: "the name ${name} may hold only lowercase letters, digits and hyphens" }
+        }
+    }
+}
+
+priv fn mcp.check_skill_root(root: str) fails { mcp.SkillError } {
+    let at = root.find("://") catch { NotFound => fail mcp.SkillError { message: "${root} is not a URI" } }
+    if at == 0 { fail mcp.SkillError { message: "${root} has no scheme" } }
+    if root.contains("?") || root.contains("#") { fail mcp.SkillError { message: "${root} can't have a query or fragment" } }
+    if root.ends_with("/") { fail mcp.SkillError { message: "${root} must not end with /" } }
+    let rest = root[at + 3..root.len()].clone()
+    for seg in rest.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { fail mcp.SkillError { message: "${root} has an empty, . or .. segment" } }
+    }
+}
+
+priv fn mcp.check_skill_path(path: str) fails { mcp.SkillError } {
+    if path.is_empty() || path.contains("\\") || path.contains("?") || path.contains("#") {
+        fail mcp.SkillError { message: "${path} is not a valid skill file path" }
+    }
+    for seg in path.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." { fail mcp.SkillError { message: "${path} has an empty, . or .. segment" } }
+    }
+}
+
+priv fn mcp.last_segment(uri: str) -> str {
+    let parts = uri.split("/")
+    parts.get_cloned(parts.len() - 1) ?? ""
+}
+
+/// The YAML frontmatter of a `SKILL.md`, converted to a JSON object (JSON text).
+pub fn mcp.skill_frontmatter(text: str) -> str fails { mcp.SkillError } {
+    let lines = text.lines()
+    let first = lines.get_cloned(0) ?? ""
+    if first.trim() != "---" { fail mcp.SkillError { message: "it doesn't start with --- frontmatter" } }
+    let body: Vec<str> = []
+    let closed = for i in 1..lines.len() {
+        let line = lines[i].clone()
+        if line.trim_end() == "---" { break true }
+        body.push(line)
+    } else { false }
+    if !closed { fail mcp.SkillError { message: "its frontmatter has no closing ---" } }
+    let yaml_text = std.text.join(body, "\n")
+    if yaml_text.len() > 65_536 { fail mcp.SkillError { message: "its frontmatter is longer than 64 KiB" } }
+    let doc = yaml.parse(yaml_text) catch {
+        e => fail mcp.SkillError { message: "its frontmatter is not valid YAML: ${std.text.show(e)}" },
+    }
+    let root = doc.root_id() ?? fail mcp.SkillError { message: "its frontmatter is empty" }
+    if !(doc.kind(root) is .Map) { fail mcp.SkillError { message: "its frontmatter must be a mapping" } }
+    mcp.yaml_json(doc, root, 0)?
+}
+
+/// A YAML node as JSON text, under the YAML 1.2 Core Schema.
+priv fn mcp.yaml_json(doc: yaml.Doc, id: yaml.NodeId, depth: u64) -> str fails { mcp.SkillError } {
+    if depth > 32 { fail mcp.SkillError { message: "its frontmatter nests more than 32 levels" } }
+    match doc.kind(id) {
+        .Map => {
+            let parts: Vec<str> = []
+            let key: Option<str> = .None
+            let c = doc.first_child(id)
+            while c is .Some(child) {
+                if key is .Some(k) {
+                    parts.push("${std.json.encode(k)}:${mcp.yaml_json(doc, child, depth + 1)?}")
+                    key = .None
+                } else {
+                    let resolved = if doc.kind(child) is .Alias { doc.resolve(child) ?? child } else { child }
+                    if !(doc.kind(resolved) is .Scalar) { fail mcp.SkillError { message: "its frontmatter has a key that isn't a scalar" } }
+                    key = .Some(doc.as_str(resolved) ?? "")
+                }
+                c = doc.next_child(id, child)
+            }
+            "{${std.text.join(parts, ",")}}"
+        },
+        .Seq => {
+            let parts: Vec<str> = []
+            let c = doc.first_child(id)
+            while c is .Some(child) {
+                parts.push(mcp.yaml_json(doc, child, depth + 1)?)
+                c = doc.next_child(id, child)
+            }
+            "[${std.text.join(parts, ",")}]"
+        },
+        .Alias => {
+            let target = doc.resolve(id) ?? fail mcp.SkillError { message: "its frontmatter has an unknown alias" }
+            mcp.yaml_json(doc, target, depth + 1)?
+        },
+        .Scalar => {
+            let text = doc.as_str(id) ?? ""
+            if !(doc.scalar_style(id) is .Plain) { return std.json.encode(text) }
+            if doc.is_null(id) { return "null" }
+            if doc.as_bool(id) is .Some(b) { return if b { "true" } else { "false" } }
+            if doc.as_i64(id) is .Some(n) { return std.json.encode(n) }
+            if doc.as_u64(id) is .Some(n) { return std.json.encode(n) }
+            if doc.as_f64(id) is .Some(x) {
+                // JSON has no infinities or NaN: those stay text.
+                if x == x && x - x == 0.0 { return std.json.encode(x) }
+            }
+            std.json.encode(text)
+        },
+        .Doc => fail mcp.SkillError { message: "its frontmatter holds more than one document" },
+    }
+}
+
+/// The `mimeType` a skill file is served with.
+pub fn mcp.skill_mime_type(f: mcp.SkillFile) -> str {
+    if !f.mime_type.is_empty() { return f.mime_type.clone() }
+    let name = mcp.last_segment(f.path)
+    let dot = name.rfind(".") catch { NotFound => return "application/octet-stream" }
+    match name[dot + 1..name.len()] {
+        "md" | "markdown" => "text/markdown",
+        "txt" => "text/plain",
+        "py" => "text/x-python",
+        "sh" => "text/x-shellscript",
+        "js" | "mjs" => "text/javascript",
+        "ts" => "text/x-typescript",
+        "html" | "htm" => "text/html",
+        "css" => "text/css",
+        "csv" => "text/csv",
+        "xml" => "application/xml",
+        "json" => "application/json",
+        "yaml" | "yml" => "application/yaml",
+        "toml" => "application/toml",
+        "svg" => "image/svg+xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "pdf" => "application/pdf",
+        _ => "application/octet-stream",
+    }
+}
+
+priv fn mcp.textual(mime: str) -> bool {
+    mime.starts_with("text/") || mime == "application/json" || mime == "application/yaml"
+        || mime == "application/xml" || mime == "application/toml" || mime == "image/svg+xml"
+}
+
+priv fn mcp.skill_digest(f: mcp.SkillFile) -> str { "sha256:${std.enc.hex_32(std.crypto.sha256(f.content))}" }
+
+/// A skill's `Skill` entry, as JSON text.
+pub fn mcp.skill_entry(s: mcp.Skill) -> str {
+    let files: Vec<str> = []
+    for f in s.files {
+        files.push("{\"uri\":${std.json.encode("${s.root}/${f.path}")},\"digest\":${std.json.encode(mcp.skill_digest(f))},\"size\":${f.content.len()}}")
+    }
+    "{\"uri\":${std.json.encode(s.uri())},\"frontmatter\":${s.frontmatter},\"resources\":[${std.text.join(files, ",")}]}"
+}
+
+/// The resource of a skill file, for `resources/list`.
+priv fn mcp.skill_resource(s: mcp.Skill, f: mcp.SkillFile) -> mcp.Resource {
+    let manifest = f.path == "SKILL.md"
+    mcp.Resource {
+        uri: "${s.root}/${f.path}",
+        name: if manifest { s.name.clone() } else { mcp.last_segment(f.path) },
+        description: if manifest { .Some(s.description.clone()) } else { .None },
+        mime_type: .Some(mcp.skill_mime_type(f)),
+        size: .Some(f.content.len()),
+    }
+}
+
+/// Every file of every skill, as resources.
+pub fn mcp.skill_resources(skills: Vec<mcp.Skill>) -> Vec<mcp.Resource> {
+    let out: Vec<mcp.Resource> = []
+    for s in skills {
+        for f in s.files { out.push(mcp.skill_resource(s, f)) }
+    }
+    out
+}
+
+/// The contents of the skill file at `uri`, or `None` when no skill holds it.
+pub fn mcp.read_skill_file(skills: Vec<mcp.Skill>, uri: str) -> Option<mcp.ResourceContents> {
+    for s in skills {
+        if !uri.starts_with("${s.root}/") { continue }
+        let path = uri[s.root.len() + 1..uri.len()]
+        for f in s.files {
+            if f.path != path { continue }
+            let mime = mcp.skill_mime_type(f)
+            if mcp.textual(mime) {
+                if (try std.text.from_utf8_slice(f.content)).ok() is .Some(text) {
+                    return .Some(mcp.ResourceContents { uri: uri.clone(), mime_type: .Some(mime), text: .Some(text) })
+                }
+            }
+            return .Some(mcp.ResourceContents { uri: uri.clone(), mime_type: .Some(mime), blob: .Some(std.enc.base64_str(f.content, .Standard)) })
+        }
+    }
+    .None
+}
+
+/// Answers `skills/list` (one page, every skill).
+pub fn mcp.list_skills(skills: Vec<mcp.Skill>, params: std.json.Value) -> str fails { mcp.RpcError } {
+    mcp.check_no_cursor(params)?
+    let entries: Vec<str> = []
+    for s in skills { entries.push(mcp.skill_entry(s)) }
+    "{\"skills\":[${std.text.join(entries, ",")}]}"
+}
+
+/// Answers `skills/get`: the entry of the skill whose `SKILL.md` is `params.uri`.
+pub fn mcp.get_skill(skills: Vec<mcp.Skill>, params: std.json.Value) -> str fails { mcp.RpcError } {
+    let uri = (params.get_view("uri") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("uri is required")
+    for s in skills {
+        if s.uri() == uri { return "{\"skill\":${mcp.skill_entry(s)}}" }
+    }
+    fail mcp.RpcError { code: mcp.INVALID_PARAMS, message: "Unknown skill: ${uri}", data: "{\"uri\":${std.json.encode(uri)}}" }
+}
+
+/// Answers `resources/directory/read`: the direct children of a skill directory.
+pub fn mcp.read_skill_directory(skills: Vec<mcp.Skill>, params: std.json.Value) -> str fails { mcp.RpcError } {
+    let uri = (params.get_view("uri") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("uri is required")
+    mcp.check_no_cursor(params)?
+    for s in skills {
+        let prefix = if uri == s.root { "" } else if uri.starts_with("${s.root}/") { "${uri[s.root.len() + 1..uri.len()]}/" } else { continue }
+        let children: Vec<str> = []
+        let dirs: Set<str> = Set.new()
+        for f in s.files {
+            if !f.path.starts_with(prefix) { continue }
+            let rest = f.path[prefix.len()..f.path.len()]
+            let slash = rest.find("/") catch { NotFound => rest.len() }
+            if slash == rest.len() {
+                children.push(std.json.encode(mcp.skill_resource(s, f)))
+            } else {
+                let dir = rest[0..slash]
+                if dirs.insert(dir.clone()) {
+                    children.push("{\"uri\":${std.json.encode("${uri}/${dir}")},\"name\":${std.json.encode(dir)},\"mimeType\":\"${mcp.DIRECTORY_MIME_TYPE}\"}")
+                }
+            }
+        }
+        // A directory exists only through the files beneath it.
+        if !children.is_empty() { return "{\"resources\":[${std.text.join(children, ",")}]}" }
+    }
+    fail mcp.RpcError { code: mcp.INVALID_PARAMS, message: "Not a directory: ${uri}", data: "{\"uri\":${std.json.encode(uri)}}" }
+}
+
+/// Every listing here is one page, so any cursor is one this server never issued.
+priv fn mcp.check_no_cursor(params: std.json.Value) fails { mcp.RpcError } {
+    if params.get_view("cursor") is .Some(c) {
+        if !c.is_null() { fail mcp.RpcError.invalid_params("unknown cursor") }
+    }
+}

@@ -21,6 +21,8 @@ pub struct mcp.Server {
     pub task_poll_ms: u64 = 500
     /// Task-supporting tools that start their task themselves, with `mcp.start_task`.
     pub deferred_task_tools: Vec<str> = []
+    /// Skills it serves through the Skills extension (`io.modelcontextprotocol/skills`).
+    pub skills: Vec<mcp.Skill> = []
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -122,12 +124,15 @@ pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resour
     let lc = if server.list_changed { "true" } else { "false" }
     let parts: Vec<str> = ["\"logging\":{}"]
     let has_prompts = mcp.Prompts.list().len() > 0
-    let has_resources = mcp.Resources.list().len() > 0 || mcp.Resources.templates().len() > 0
+    let has_resources = mcp.Resources.list().len() > 0 || mcp.Resources.templates().len() > 0 || !server.skills.is_empty()
     if has_prompts || has_resources { parts.push("\"completions\":{}") }
     if has_prompts { parts.push("\"prompts\":{\"listChanged\":${lc}}") }
     if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":${lc}}") }
     if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":${lc}}") }
-    if server.tasks { parts.push("\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}") }
+    let extensions: Vec<str> = []
+    if server.tasks { extensions.push("\"${mcp.TASKS_EXTENSION}\":{}") }
+    if !server.skills.is_empty() { extensions.push("\"${mcp.SKILLS_EXTENSION}\":{\"directoryRead\":true}") }
+    if !extensions.is_empty() { parts.push("\"extensions\":{${std.text.join(extensions, ",")}}") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -172,12 +177,20 @@ pub fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.jso
             }
             std.json.encode(result)
         },
-        "resources/list" => "{\"resources\":${std.json.encode(mcp.Resources.list())}}",
+        "resources/list" => {
+            let all = mcp.Resources.list()
+            for r in mcp.skill_resources(server.skills) { all.push(r.clone()) }
+            "{\"resources\":${std.json.encode(all)}}"
+        },
         "resources/templates/list" => "{\"resourceTemplates\":${std.json.encode(mcp.Resources.templates())}}",
         "resources/read" => {
             let uri = mcp.required_str(params, "uri")?
+            if mcp.read_skill_file(server.skills, uri) is .Some(c) { return "{\"contents\":[${std.json.encode(c)}]}" }
             "{\"contents\":${std.json.encode(mcp.Resources.read(ctx, uri)?)}}"
         },
+        "skills/list" if !server.skills.is_empty() => mcp.list_skills(server.skills, params)?,
+        "skills/get" if !server.skills.is_empty() => mcp.get_skill(server.skills, params)?,
+        "resources/directory/read" if !server.skills.is_empty() => mcp.read_skill_directory(server.skills, params)?,
         "resources/subscribe" => {
             mcp.Sessions.subscribe(ctx.session, mcp.required_str(params, "uri")?)
             "{}"

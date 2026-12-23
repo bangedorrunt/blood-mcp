@@ -103,12 +103,14 @@ priv fn mcp.modern_method(method: str) -> bool {
         || method == "resources/list" || method == "resources/templates/list" || method == "resources/read"
         || method == "prompts/list" || method == "prompts/get" || method == "completion/complete"
         || method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel"
+        || method == "skills/list" || method == "skills/get" || method == "resources/directory/read"
 }
 
 /// The methods whose results carry caching hints.
 priv fn mcp.cacheable(method: str) -> bool {
     method == "server/discover" || method == "tools/list" || method == "prompts/list"
         || method == "resources/list" || method == "resources/templates/list" || method == "resources/read"
+        || method == "skills/list" || method == "skills/get" || method == "resources/directory/read"
 }
 
 /// The methods that may answer with an `InputRequiredResult`.
