@@ -292,3 +292,84 @@ test "interop: an MCP Apps host built on the TypeScript SDK reads this server's 
         assert llogs.stdout == expected
     }
 }
+
+/// The TypeScript SDK's Events client (`@modelcontextprotocol/client/ext/events`) against this
+/// server: it lists the event types, then follows `clock.tick` by each delivery mode, the
+/// webhook one with its own receiver on 127.0.0.1.
+const TS_EVENTS_CLIENT: str = """
+import http from 'node:http';
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { EventsClientExtension } from '@modelcontextprotocol/client/ext/events';
+const [url] = process.argv.slice(1);
+let handler;
+const receiver = http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const chunk of req) chunks.push(chunk);
+  const request = new Request(`http://127.0.0.1:$${receiver.address().port}$${req.url}`, {
+    method: req.method,
+    headers: Object.entries(req.headers).flatMap(([k, v]) => (Array.isArray(v) ? v.map((x) => [k, x]) : [[k, v]])),
+    body: Buffer.concat(chunks),
+  });
+  const response = await handler(request);
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  res.end(Buffer.from(await response.arrayBuffer()));
+});
+await new Promise((resolve) => receiver.listen(0, '127.0.0.1', resolve));
+const events = new EventsClientExtension({ webhook: { url: `http://127.0.0.1:$${receiver.address().port}/hooks` }, pollIntervalFloorMs: 200 });
+handler = events.createWebhookHandler();
+const client = new Client({ name: 'ts-events', version: '1.0.0' }, { versionNegotiation: { mode: 'auto' }, extensions: [events] });
+await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+const out = [`supported $${events.supported}`];
+const listing = await events.list();
+for (const e of listing.events) out.push(`type $${e.name} $${e.delivery.join(',')}`);
+const follow = async (delivery, cursor) => {
+  const sub = await events.subscribe({ name: 'clock.tick', arguments: { every_ms: 200 }, delivery, cursor });
+  const ticks = [];
+  for await (const e of sub) {
+    ticks.push(e.data.tick);
+    if (ticks.length === 3) break;
+  }
+  const last = sub.cursor;
+  await sub.cancel();
+  const consecutive = ticks.every((t, i) => i === 0 || t === ticks[i - 1] + 1);
+  out.push(`$${delivery} mode $${sub.deliveryMode} events $${ticks.length} consecutive $${consecutive}`);
+  return { ticks, last };
+};
+await follow('poll');
+const pushed = await follow('push');
+await follow('webhook');
+// Resuming from a cursor replays what came after it.
+const resumed = await follow('push', String(pushed.ticks[0]));
+out.push(`resumed from cursor $${resumed.ticks[0] === pushed.ticks[0] + 1}`);
+try {
+  await events.subscribe({ name: 'nope', delivery: 'poll' });
+} catch (e) {
+  out.push(`unknown $${e.code}`);
+}
+console.log(out.join(String.fromCharCode(10)));
+await client.close();
+receiver.close();
+process.exit(0);
+"""
+
+@timeout(ms: 900000)
+test "interop: the TypeScript SDK's Events client follows this server by poll, push and webhook" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, retry_delays_ms: [500, 1_000] }) } {
+        if !testcontainers.available() { return }
+        ensure_ts_image()?
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://localhost:${port}/mcp"
+        let run = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            testcontainers.with_container(ts_spec(TS_EVENTS_CLIENT, [url.clone()], .Started)) { c => (c.wait(180_000)?, c.logs()?) }?
+        }
+        let (code, logs) = run
+        if code != 0 || !logs.stderr.is_empty() { let _ = dbg((logs.stdout.clone(), logs.stderr.clone())) }
+        assert code == 0
+        let expected = "supported true\ntype clock.tick poll,push,webhook\ntype test.flaky poll,push,webhook\ntype test.revoked poll,push,webhook\ntype test.push_only push\npoll mode poll events 3 consecutive true\npush mode push events 3 consecutive true\nwebhook mode webhook events 3 consecutive true\npush mode push events 3 consecutive true\nresumed from cursor true\nunknown -32023\n"
+        assert logs.stdout == expected
+    }
+}

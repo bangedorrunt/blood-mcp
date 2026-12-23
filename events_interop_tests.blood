@@ -1,0 +1,173 @@
+/// MCP Events end to end with other MCP clients' Events support, in containers on the host
+/// network: the Vercel AI SDK (`@ai-sdk/mcp`), TanStack AI (`@tanstack/ai-mcp`), Mastra
+/// (`@mastra/mcp`) and the Python MCP SDK's unreleased Events client (python-sdk PR 3822). Each
+/// container runs a probe from `fixtures/events-interop` (the same probes zio-http-mcp runs): the
+/// client subscribes to `incident.created` with a webhook on its own `127.0.0.1`, the test emits
+/// one incident once the client has its subscribe answer, the client's receiver verifies it and
+/// hands it over, then the client unsubscribes. Each probe prints `RESULT` lines. The tests pass
+/// without running when no Docker daemon answers.
+namespace mcp.conformance
+
+const PYTHON_SDK_COMMIT: str = "a5e06301315a4f56b9467f7dd30eaecd525ff0cc"
+
+/// An incident, and the filter a subscription gives.
+@derive(std.Json, mcp.JsonSchema)
+pub struct mcp.conformance.Incident {
+    pub id: str
+    pub severity: str
+}
+
+@derive(std.Json, mcp.JsonSchema)
+pub struct mcp.conformance.IncidentFilter {
+    pub severity: Option<str> = .None
+}
+
+/// `incident.created`, read from the event buffer and filtered by severity.
+pub layer mcp.conformance.Incidents: mcp.Events needs { mcp.EventBuffer } {
+    fn list() -> Vec<mcp.EventType> {
+        [mcp.EventType { name: "incident.created", description: "An incident was opened", input_schema: mcp.conformance.IncidentFilter.json_schema(), payload_schema: mcp.conformance.Incident.json_schema(), poll_ms: 1_000, check_ms: 200 }]
+    }
+    fn validate(name: str, arguments: std.json.Value) fails { mcp.EventError } {
+        if name != "incident.created" { fail mcp.EventError.NotFound }
+        let _ = mcp.event_args<mcp.conformance.IncidentFilter>(arguments)?
+    }
+    fn check(req: mcp.EventRequest) -> mcp.EventBatch fails { mcp.EventError } {
+        if req.name != "incident.created" { fail mcp.EventError.NotFound }
+        let filter = mcp.event_args<mcp.conformance.IncidentFilter>(req.arguments)?
+        let batch = mcp.EventBuffer.read(req)
+        let kept: Vec<mcp.EventEmit> = []
+        for e in batch.events {
+            let incident = std.json.decode<mcp.conformance.Incident>(e.data) ?? mcp.conformance.Incident { id: "", severity: "" }
+            if filter.severity is .Some(s) && s != incident.severity { continue }
+            kept.push(e.clone())
+        }
+        mcp.EventBatch { events: kept, cursor: batch.cursor, truncated: batch.truncated, has_more: batch.has_more }
+    }
+}
+
+priv fn interop_hooks() -> mcp.WebhookConfig {
+    mcp.WebhookConfig { anonymous: true, allow_http: true, allow_private: true, retry_delays_ms: [500, 1_000, 2_000] }
+}
+
+priv fn events_server(compatibility: mcp.EventsCompatibility) -> mcp.Server {
+    mcp.Server { info: mcp.Implementation { name: "events-interop", version: "1.0.0" }, events_compatibility: compatibility }
+}
+
+priv fn fixture_text(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text("fixtures/events-interop/${path}") ?? ""
+}
+
+priv fn ensure_events_js_image() needs { testcontainers.Engine, std.sys.Fs } fails { testcontainers.Error } {
+    let image = "blood-mcp-events-js:1"
+    if testcontainers.image_exists(image)? { return }
+    let files: Vec<testcontainers.File> = []
+    for f in ["package.json", "package-lock.json", "probe.mjs", "ai-sdk.mjs", "tanstack.mjs", "mastra.mjs"] {
+        files.push(testcontainers.File { path: f.clone(), text: fixture_text("js/${f}") })
+    }
+    let dockerfile = "FROM node:22-slim\nWORKDIR /probe\nCOPY package.json package-lock.json ./\nRUN npm ci --ignore-scripts --no-audit --no-fund\nCOPY probe.mjs ai-sdk.mjs tanstack.mjs mastra.mjs ./\nENTRYPOINT [\"node\", \"probe.mjs\"]\n"
+    files.push(testcontainers.File { path: "Dockerfile", text: dockerfile })
+    let _ = testcontainers.build(image, files)?
+}
+
+priv fn ensure_events_python_image() needs { testcontainers.Engine, std.sys.Fs } fails { testcontainers.Error } {
+    let image = "blood-mcp-events-python:${PYTHON_SDK_COMMIT}"
+    if testcontainers.image_exists(image)? { return }
+    // A clone with its tags: the package's version comes from them (uv-dynamic-versioning).
+    let dockerfile = "FROM python:3.12-slim\nWORKDIR /probe\nRUN apt-get update && apt-get install -y --no-install-recommends git && rm -rf /var/lib/apt/lists/*\nRUN git clone --filter=blob:none https://github.com/modelcontextprotocol/python-sdk /sdk && git -C /sdk checkout ${PYTHON_SDK_COMMIT}\nRUN pip install --no-cache-dir /sdk/src/mcp-types /sdk\nCOPY probe.py probe.py\nENTRYPOINT [\"python\", \"probe.py\"]\n"
+    let _ = testcontainers.build(image, [testcontainers.File { path: "probe.py", text: fixture_text("python/probe.py") }, testcontainers.File { path: "Dockerfile", text: dockerfile }])?
+}
+
+/// What a probe printed: its `RESULT` lines without the prefix.
+priv fn results_of(stdout: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in stdout.lines() {
+        if line.starts_with("RESULT ") { out.push(line[7..line.len()].clone()) }
+    }
+    out
+}
+
+priv fn any_starts(lines: Vec<str>, prefix: str) -> bool {
+    for l in lines {
+        if l.starts_with(prefix) { return true }
+    }
+    false
+}
+
+/// Serves `incident.created` with webhook delivery, runs the probe `image` with `args` and the
+/// MCP URL, and emits the incident once it has subscribed. Answers its `RESULT` lines.
+priv fn run_events_probe(server: mcp.Server, image: str, args: Vec<str>) -> Vec<str> needs { mcp.Features, mcp.EventBuffer, testcontainers.Engine, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, testcontainers.Error } {
+    let listener = mcp.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    let cmd = args.clone()
+    cmd.push("http://localhost:${port}/mcp")
+    let spec = testcontainers.Spec { image: image.clone(), cmd, network: .Host, pull: .Never, wait: .Started }
+    let out = scope {
+        let serving = fork { mcp.serve_http(server, mcp.HttpConfig { workers: 4 }, listener) }
+        defer std.tasks.Task.cancel(move serving)
+        testcontainers.with_container(spec) { c =>
+            // Emit once the client has its subscribe answer, so the subscription starts before
+            // the event. A probe that fails to subscribe exits without it.
+            let deadline = std.sys.Clock.now() + 180_000_000_000
+            loop {
+                let logs = c.logs()?
+                if logs.stdout.contains("RESULT subscribed ") {
+                    mcp.EventBuffer.emit("incident.created", mcp.EventEmit { data: std.json.encode(mcp.conformance.Incident { id: "INC-1", severity: "P1" }), event_id: "evt_inc_1" })
+                    break
+                }
+                if logs.stdout.contains("RESULT error") || std.sys.Clock.now() > deadline { break }
+                std.sys.Clock.sleep(std.time.millis(100))
+            }
+            let _ = c.wait(120_000)?
+            c.logs()?
+        }?
+    }
+    let lines = results_of(out.stdout)
+    if lines.is_empty() || any_starts(lines, "error") { let _ = dbg((out.stdout.clone(), out.stderr.clone())) }
+    lines
+}
+
+/// The full round trip: subscribed, the challenge passed, the event delivered and received,
+/// then unsubscribed, with nothing left subscribed.
+priv fn round_trip(lines: Vec<str>) -> bool needs { mcp.Webhooks } {
+    any_starts(lines, "subscribed ") && any_starts(lines, "verification 200 ") && any_starts(lines, "delivery 2")
+        && lines.contains("event evt_inc_1 incident.created {\"id\":\"INC-1\",\"severity\":\"P1\"}")
+        && lines.contains("unsubscribed") && !any_starts(lines, "error ") && mcp.Webhooks.list().is_empty()
+}
+
+@timeout(ms: 1200000)
+test "events interop: the AI SDK, TanStack AI and Mastra clients over webhooks (KnownClients)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()) } {
+        if !testcontainers.available() { return }
+        ensure_events_js_image()?
+        for sdk in ["ai-sdk", "tanstack", "mastra"] {
+            let lines = run_events_probe(events_server(.KnownClients), "blood-mcp-events-js:1", [sdk.clone()])?
+            let _ = dbg((sdk.clone(), lines.clone()))
+            assert round_trip(lines)
+        }
+    }
+}
+
+@timeout(ms: 1200000)
+test "events interop: by default Mastra's events/subscribe without Mcp-Name is refused, as SEP-3415 says" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()) } {
+        if !testcontainers.available() { return }
+        ensure_events_js_image()?
+        let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-js:1", ["mastra"])?
+        let _ = dbg(lines.clone())
+        assert !any_starts(lines, "subscribed ")
+        assert any_starts(lines, "error ")
+        assert mcp.Webhooks.list().is_empty()
+    }
+}
+
+@timeout(ms: 1800000)
+test "events interop: the Python MCP SDK's Events client (PR 3822) over webhooks, to the spec" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.EventBuffer.Memory(600_000, 1_000), mcp.conformance.Incidents, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Webhooks.Memory(interop_hooks()) } {
+        if !testcontainers.available() { return }
+        ensure_events_python_image()?
+        let lines = run_events_probe(events_server(.Spec), "blood-mcp-events-python:${PYTHON_SDK_COMMIT}", [])?
+        let _ = dbg(lines.clone())
+        assert round_trip(lines)
+    }
+}
