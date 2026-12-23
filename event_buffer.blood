@@ -1,0 +1,93 @@
+/// An in-memory window of the events a server emits for an upstream that has no history to read
+/// (webhooks it receives, a message bus): the program emits each event as it happens, and the
+/// event type's check function reads the buffer. Its cursors belong to this process, so a client
+/// resuming with one from before a restart is told `truncated` and given what the buffer holds.
+namespace mcp
+
+pub shareable service mcp.EventBuffer {
+    /// Adds an event of type `name`. An empty `timestamp` is now.
+    fn emit(name: str, e: mcp.EventEmit);
+    /// The events of `req.name` since `req.cursor`, a cursor this buffer gave.
+    fn read(req: mcp.EventRequest) -> mcp.EventBatch;
+}
+
+priv struct Buffered {
+    seq: u64
+    name: str
+    /// When it was emitted (wall ms), for `max_age_ms`.
+    at_ms: u64
+    emit: mcp.EventEmit
+}
+
+priv struct BufferState {
+    entries: Vec<Buffered> = []
+    /// The last sequence number given.
+    seq: u64 = 0
+}
+
+/// A buffer keeping each event for `max_age_ms`, and at most `max_events` of them.
+pub layer mcp.EventBuffer.Memory(max_age_ms: u64, max_events: u64): mcp.EventBuffer needs { std.sys.Clock, std.sys.Random } {
+    let state: std.sync.Shared<std.sync.Mutex<BufferState>> = std.sync.Shared.new_mutex<BufferState>(BufferState {})
+    /// Tells this process's cursors from another's.
+    let epoch: str = random_token(6)
+
+    fn emit(name: str, e: mcp.EventEmit) {
+        let now = mcp.wall_ms()
+        let stamped = e.clone()
+        if stamped.timestamp.is_empty() { stamped.timestamp = mcp.rfc3339_ms(now) }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.seq += 1
+            let kept: Vec<Buffered> = []
+            let first = if s.entries.len() + 1 > max_events { s.entries.len() + 1 - max_events } else { 0 }
+            for i in first..s.entries.len() {
+                if s.entries[i].at_ms + max_age_ms > now { kept.push(s.entries[i].clone()) }
+            }
+            kept.push(Buffered { seq: s.seq, name: name.clone(), at_ms: now, emit: stamped.clone() })
+            s.entries = kept
+        }
+    }
+
+    fn read(req: mcp.EventRequest) -> mcp.EventBatch {
+        let now = mcp.wall_ms()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let head = "${epoch}:${s.seq}"
+            let .Some(c) = req.cursor else { return mcp.EventBatch { cursor: .Some(head) } }
+            let oldest = if s.entries.is_empty() { s.seq + 1 } else { s.entries[0].seq }
+            // A cursor of this buffer, still in its window, reads on from there; any other gets
+            // what the buffer holds, as a gap.
+            let ours = c.starts_with("${epoch}:")
+            let from_seq = if ours { std.num.parse_u64(c[epoch.len() + 1..c.len()]) ?? 0 } else { 0 }
+            let valid = ours && from_seq <= s.seq && from_seq + 1 >= oldest
+            let start = if valid { from_seq } else { oldest - 1 }
+            let truncated = !valid
+            let floor = match req.max_age_ms {
+                .Some(age) => if now > age { now - age } else { 0 },
+                .None => 0,
+            }
+            let events: Vec<mcp.EventEmit> = []
+            let last = start
+            let more = false
+            for b in s.entries {
+                if b.seq <= start { continue }
+                if events.len() >= req.max_events {
+                    more = true
+                    break
+                }
+                last = b.seq
+                if b.name != req.name { continue }
+                if b.at_ms < floor { continue }
+                let e = b.emit.clone()
+                e.cursor = .Some("${epoch}:${b.seq}")
+                events.push(e)
+            }
+            let skipped_by_age = floor > 0 && {
+                let any = false
+                for b in s.entries {
+                    if b.seq > start && b.at_ms < floor && b.name == req.name { any = true }
+                }
+                any
+            }
+            mcp.EventBatch { events, cursor: .Some("${epoch}:${last}"), truncated: truncated || skipped_by_age, has_more: more }
+        }
+    }
+}

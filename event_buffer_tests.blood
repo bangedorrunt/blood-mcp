@@ -1,0 +1,45 @@
+namespace mcp
+
+priv fn buffered(cursor: Option<str>, max_events: u64) -> mcp.EventBatch needs { mcp.EventBuffer } {
+    let empty = std.json.Value.parse("{}") ?? std.json.Value.Null
+    mcp.EventBuffer.read(mcp.EventRequest { name: "incident.created", arguments: empty, cursor: cursor.clone(), max_events })
+}
+
+test "event buffer: reads what was emitted since a cursor, by event type" {
+    provide { std.sys.Host, mcp.EventBuffer.Memory(600_000, 100) } {
+        let start = buffered(.None, 100)
+        assert start.events.is_empty()
+        mcp.EventBuffer.emit("incident.created", mcp.EventEmit { data: "{\"id\":\"INC-1\"}", event_id: "evt_1" })
+        mcp.EventBuffer.emit("other.thing", mcp.EventEmit { data: "{}" })
+        mcp.EventBuffer.emit("incident.created", mcp.EventEmit { data: "{\"id\":\"INC-2\"}", event_id: "evt_2" })
+        let got = buffered(start.cursor, 100)
+        assert got.events.len() == 2
+        assert got.events[0].event_id == "evt_1"
+        assert !got.events[0].timestamp.is_empty()
+        assert got.events[1].data == "{\"id\":\"INC-2\"}"
+        assert !got.truncated
+        let after = buffered(got.cursor, 100)
+        assert after.events.is_empty()
+        assert after.cursor == got.cursor
+        let capped = buffered(start.cursor, 1)
+        assert capped.events.len() == 1
+        assert capped.has_more
+        let rest = buffered(capped.cursor, 100)
+        assert rest.events.len() == 1
+        assert rest.events[0].event_id == "evt_2"
+    }
+}
+
+test "event buffer: a cursor it didn't give, or one past its window, is a gap" {
+    provide { std.sys.Host, mcp.EventBuffer.Memory(600_000, 2) } {
+        let start = buffered(.None, 100)
+        for i in 0..3 { mcp.EventBuffer.emit("incident.created", mcp.EventEmit { data: "{}", event_id: "e${i}" }) }
+        let old = buffered(start.cursor, 100)
+        assert old.truncated
+        assert old.events.len() == 2
+        assert old.events[0].event_id == "e1"
+        let foreign = buffered(.Some("elsewhere:1"), 100)
+        assert foreign.truncated
+        assert foreign.events.len() == 2
+    }
+}
