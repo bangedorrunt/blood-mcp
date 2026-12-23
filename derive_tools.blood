@@ -61,8 +61,9 @@ priv fn mcp.internal.json_schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan
 /// `requestedSchema` of an elicitation whose answer is the struct. Elicitation accepts flat
 /// objects only, so each public field must be a `str`, `bool`, integer, float, an enum
 /// without fields (a single choice) or a `Vec` of one (several choices), or an `Option` of
-/// these, which makes it optional. A field's doc comment is its `description`. Decode the
-/// answer with `mcp.accepted<T>`.
+/// these, which makes it optional. A field's doc comment is its `description`, and a literal
+/// default (`= true`, `= 3`, `= "Ada"`) its `default`; an enum default (`= .Small`) isn't a
+/// literal to the deriver and is left out. Decode the answer with `mcp.accepted<T>`.
 @deriver(mcp.internal.derive_elicit_schema, outputs: ["fn {T}.elicit_schema"])
 pub trait mcp.ElicitSchema {}
 
@@ -86,9 +87,12 @@ priv fn mcp.internal.elicit_schema_plan(s: std.meta.Schema) -> std.meta.DerivePl
         if f.private { continue }
         let optional = mcp.internal.is_option(s, f.ty)
         let ty = if optional { mcp.internal.option_arg(s, f.ty) ?? f.ty } else { f.ty }
-        let base = mcp.internal.elicit_property(s, ty, f.name)?
+        let parts: Vec<str> = [mcp.internal.elicit_property(s, ty, f.name)?]
         let doc = f.doc.trim()
-        let prop = if doc.is_empty() { "{${base}}" } else { "{${base},\"description\":${std.json.encode(doc)}}" }
+        if !doc.is_empty() { parts.push("\"description\":${std.json.encode(doc)}") }
+        let default = mcp.internal.default_json(f.default)
+        if !default.is_empty() { parts.push("\"default\":${default}") }
+        let prop = "{${std.text.join(parts, ",")}}"
         props.push("${std.json.encode(f.name)}:${prop}")
         if f.default is .Required && !optional { required.push(std.json.encode(f.name)) }
     }
@@ -104,6 +108,33 @@ priv fn mcp.internal.elicit_schema_plan(s: std.meta.Schema) -> std.meta.DerivePl
         body: quote { $schema },
     }
     std.meta.items(b, [f])
+}
+
+/// A field's declared default as JSON, or `""` when it has none the deriver can read (no
+/// default, or one computed rather than written as a literal).
+priv fn mcp.internal.default_json(d: std.meta.Default) -> str {
+    let std.meta.Default.Literal { value } = d else { return "" }
+    match value {
+        .Bool { value } => if value { "true" } else { "false" },
+        .U8 { value } => std.json.encode(value.to_u64()),
+        .U16 { value } => std.json.encode(value.to_u64()),
+        .U32 { value } => std.json.encode(value.to_u64()),
+        .U64 { value } => std.json.encode(value),
+        .I8 { value } => std.json.encode(value.to_i64()),
+        .I16 { value } => std.json.encode(value.to_i64()),
+        .I32 { value } => std.json.encode(value.to_i64()),
+        .I64 { value } => std.json.encode(value),
+        .F32 { bits } => std.json.encode(std.f32.from_bits(bits).to_f64()),
+        .F64 { bits } | .Float { bits } => std.json.encode(std.f64.from_bits(bits)),
+        .Str { value } => std.json.encode(value),
+        // An untyped integer literal: two's complement over 128 bits.
+        .Int { high, low } => {
+            if high == 0 { return std.json.encode(low) }
+            if high == -1 && low >= 0x8000_0000_0000_0000 { return "-${(0xFFFF_FFFF_FFFF_FFFF - low) + 1}" }
+            ""
+        },
+        _ => "",
+    }
 }
 
 /// The type an `Option<T>` holds.

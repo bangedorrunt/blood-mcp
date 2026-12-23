@@ -188,3 +188,21 @@ test "derive: ElicitSchema writes a flat requestedSchema" {
     assert mcp.accepted<OrderForm>(mcp.Elicited { action: "decline", content: std.json.Value.Null })?.is_none()
     assert (try mcp.accepted<OrderForm>(mcp.Elicited { action: "accept", content: std.json.Value.parse("{\"name\":1}")? })).is_err()
 }
+
+@derive(std.Json, mcp.ElicitSchema)
+priv struct Preferences {
+    name: str = "Ada"
+    age: u8 = 36
+    ratio: f64 = 0.5
+    subscribe: bool = true
+    size: Size = .Small
+}
+
+test "derive: ElicitSchema writes literal defaults" {
+    assert Preferences.elicit_schema().contains("\"name\":{\"type\":\"string\",\"default\":\"Ada\"}")
+    assert Preferences.elicit_schema().contains("\"age\":{\"type\":\"integer\",\"minimum\":0,\"default\":36}")
+    assert Preferences.elicit_schema().contains("\"ratio\":{\"type\":\"number\",\"default\":0.5}")
+    assert Preferences.elicit_schema().contains("\"subscribe\":{\"type\":\"boolean\",\"default\":true}")
+    // An enum default isn't a literal to the deriver.
+    assert Preferences.elicit_schema().contains("\"size\":{\"type\":\"string\",\"enum\":[\"Small\",\"Large\"]}}")
+}

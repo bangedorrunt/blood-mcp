@@ -280,7 +280,9 @@ priv layer ConfirmTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
 
 `@derive(mcp.ElicitSchema)` writes `Confirmation.elicit_schema()` from the struct, and
 `mcp.accepted<Confirmation>` decodes an accepted answer into it (`None` when the user declined
-or cancelled). An elicitation asks only for a flat object, so the deriver refuses fields
+or cancelled). A field's literal default (`= true`, `= 3`, `= "Ada"`) becomes the schema's
+`default`; an enum default isn't a literal to the deriver and is left out. An elicitation
+asks only for a flat object, so the deriver refuses fields
 other than strings, booleans, numbers, field-less enums (one choice), `Vec`s of them (several
 choices), and `Option`s of these (optional).
 
