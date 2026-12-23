@@ -523,9 +523,8 @@ write to standard output; log to standard error.
 
 - In authorization: a browser for interactive consent (the client takes the code from the
   authorization server's redirect), a JWT token verifier on the server (coming with
-  blood-jwt),
-  and the kit's extension scenarios for JWT client authentication, DPoP, enterprise-managed
-  authorization and workload identity.
+  blood-jwt), and the kit's extension scenarios for JWT client authentication, DPoP,
+  enterprise-managed authorization and workload identity.
 - The Events extension.
 - Pagination on the server: lists, `skills/list` and directory reads return one page.
 - Skills whose content is generated (`"resources": "dynamic"`) on the server. The client
