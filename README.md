@@ -187,7 +187,9 @@ On 2026-07-28:
 A server that's part of a larger site serves with `mcp.serve_http_with(server, config, auth,
 listener)` and an `mcp.HttpRoutes` layer: `route` answers each request to another path than
 `config.path` (`None` is a `404`), and `observe` sees every request as it arrives, for
-logging. `config.path` may be `"/"`.
+logging. `config.path` may be `"/"`. A `GET` of `config.path` that doesn't accept
+`text/event-stream` goes to `route` too, so a browser can be shown a page about the server;
+`None` there gives MCP's `406`.
 
 ## While a request runs
 

@@ -66,7 +66,9 @@ pub struct mcp.HttpReply {
 pub shareable service mcp.HttpRoutes {
     /// Sees each request as it arrives, before it's answered: for logging.
     fn observe(req: mcp.HttpExchange);
-    /// Answers a request to a path other than the MCP endpoint's, or `None` for a `404`.
+    /// Answers a request to a path other than the MCP endpoint's, or `None` for a `404`; also a
+    /// `GET` of the MCP endpoint that doesn't accept `text/event-stream`, which is a browser's,
+    /// not a client's, or `None` for MCP's own answer (`406`).
     fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply>;
 }
 
@@ -77,7 +79,8 @@ pub layer mcp.HttpRoutes.None: mcp.HttpRoutes {
 }
 
 /// `serve_http` (or with `auth`, `serve_http_auth`) for a server with other routes too: a
-/// request to another path than `config.path` goes to `mcp.HttpRoutes.route`.
+/// request to another path than `config.path` goes to `mcp.HttpRoutes.route`, and so does a
+/// `GET` of `config.path` that doesn't accept `text/event-stream` (a page about the server).
 pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     mcp.serve_listener(server, config, auth, listener)
 }
@@ -269,6 +272,14 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp
     if auth is .Some(a) && req.method is .Get && is_metadata_path(a, req.path) {
         mcp.write_response(fd, 200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
         return req.keep_alive
+    }
+    // A GET that can't take an event stream isn't an MCP client's (a client MUST accept
+    // `text/event-stream`): a browser's, which the program may answer with a page.
+    if req.path == config.path && req.method is .Get && !req.accept.contains("text/event-stream") {
+        if mcp.HttpRoutes.route(exchange) is .Some(r) {
+            mcp.write_response(fd, r.status, r.content_type, r.body, r.headers)
+            return req.keep_alive
+        }
     }
     if req.path != config.path {
         match mcp.HttpRoutes.route(exchange) {

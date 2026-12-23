@@ -198,6 +198,7 @@ priv layer HealthRoutes: mcp.HttpRoutes {
     fn observe(_req: mcp.HttpExchange) {}
     fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply> {
         if req.method == "GET" && req.path == "/health" { return .Some(mcp.HttpReply { body: "{\"status\":\"ok\",\"q\":${std.json.encode(req.query)},\"ua\":${std.json.encode(req.header("user-agent"))}}" }) }
+        if req.method == "GET" && req.path == "/" && req.header("accept").contains("text/html") { return .Some(mcp.HttpReply { content_type: "text/html; charset=utf-8", body: "<h1>about</h1>" }) }
         .None
     }
 }
@@ -207,19 +208,28 @@ test "http: other paths go to the program's routes, and the MCP endpoint can be 
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let (health, missing, root) = scope {
+        let (health, missing, root, page, plain, sse) = scope {
             let server = fork { mcp.serve_http_with(mcp.conformance.server(), mcp.HttpConfig { path: "/", workers: 2 }, .None, listener) }
             defer std.tasks.Task.cancel(move server)
             let h = exchange(port, "GET /health?x=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: probe/1\r\nConnection: close\r\n\r\n")
             let m = exchange(port, "GET /.env HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
             let r = exchange(port, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
-            (h, m, r)
+            let page = exchange(port, "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/html,*/*;q=0.8\r\nConnection: close\r\n\r\n")
+            let plain = exchange(port, "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: application/json\r\nConnection: close\r\n\r\n")
+            let sse = exchange(port, "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream, text/html\r\nConnection: close\r\n\r\n")
+            (h, m, r, page, plain, sse)
         }
         assert health.status == 200
         assert health.body == "{\"status\":\"ok\",\"q\":\"x=1\",\"ua\":\"probe/1\"}"
         assert missing.status == 404
         assert root.status == 200
         assert root.body.contains("\"protocolVersion\":\"2025-11-25\"")
+        // A browser's GET of the endpoint gets the program's page; one the routes don't answer
+        // gets MCP's 406; a client's (accepting an event stream) is MCP's, here without a session.
+        assert page.status == 200
+        assert page.body == "<h1>about</h1>"
+        assert plain.status == 406
+        assert sse.status == 400
         assert host_allowed(mcp.HttpConfig { allowed_hosts: ["*"] }, "rss2mcp.example.dev")
         assert !host_allowed(mcp.HttpConfig { allowed_hosts: ["a.example"] }, "b.example")
     }
