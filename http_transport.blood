@@ -301,6 +301,7 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
         let session = mcp.new_session_id()
         mcp.Sessions.open(session)
         if !principal.is_empty() { mcp.Sessions.set_principal(session, 0, principal) }
+        mcp.Sessions.set_agent(session, "", mcp.header_of(req, "user-agent") ?? "")
         let reply = mcp.handle(server, session, 0, msg)
         mcp.write_response(fd, 200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
         return req.keep_alive

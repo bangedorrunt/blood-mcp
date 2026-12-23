@@ -29,6 +29,9 @@ priv struct SessionState {
     standalone: u64 = 0
     /// The JSON of the principal the session belongs to, or `""`.
     principal: str = ""
+    /// The client's `clientInfo.name` and the `User-Agent` it connected with.
+    client_name: str = ""
+    user_agent: str = ""
 }
 
 priv struct StreamState {
@@ -123,6 +126,11 @@ pub shareable service mcp.Sessions {
     fn set_client(session: str, protocol: str, capabilities: str);
     /// The client's capabilities, as JSON text.
     fn client_capabilities(session: str) -> str;
+    /// Records who the client says it is: its `clientInfo.name` and its `User-Agent`. Empty
+    /// values leave what was recorded.
+    fn set_agent(session: str, name: str, user_agent: str);
+    /// The client's `clientInfo.name` and `User-Agent`.
+    fn agent(session: str) -> (str, str);
     fn set_log_level(session: str, level: mcp.LogLevel);
     fn log_level(session: str) -> mcp.LogLevel;
     fn subscribe(session: str, uri: str);
@@ -243,6 +251,22 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             match s.sessions.get_view(session) {
                 .Some(st) => st.client_caps.clone(),
                 .None => "{}",
+            }
+        }
+    }
+    fn set_agent(session: str, name: str, user_agent: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            if !name.is_empty() { st.client_name = name.clone() }
+            if !user_agent.is_empty() { st.user_agent = user_agent.clone() }
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn agent(session: str) -> (str, str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_view(session) {
+                .Some(st) => (st.client_name.clone(), st.user_agent.clone()),
+                .None => ("", ""),
             }
         }
     }

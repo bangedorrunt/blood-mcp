@@ -16,9 +16,9 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
         write_response(fd, 202, "", "", "")
         return req.keep_alive
     }
-    let checked = try mcp.check_modern(req, msg)
+    let checked = try mcp.check_modern(req, msg, server.events_compatibility is .KnownClients)
     let meta = match checked {
-        .Ok(m) => m,
+        .Ok(m) => mcp.RequestMeta { version: m.version.clone(), capabilities: m.capabilities.clone(), log_level: m.log_level.clone(), client_name: m.client_name.clone(), user_agent: header_of(req, "user-agent") ?? "" },
         .Err(e) => {
             write_response(fd, if e.code == mcp.METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcp.error_response(msg.id, e), "")
             return req.keep_alive
@@ -60,7 +60,7 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
 }
 
 /// Checks a 2026-07-28 request's `_meta`, its version, and its headers against its body.
-priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming) -> mcp.RequestMeta needs { mcp.Tools } fails { mcp.RpcError } {
+priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming, lenient_events: bool) -> mcp.RequestMeta needs { mcp.Tools } fails { mcp.RpcError } {
     let meta = mcp.request_meta(msg)?
     let header = header_of(req, "mcp-protocol-version") ?? fail mcp.mismatch("the MCP-Protocol-Version header is required")
     if header != meta.version { fail mcp.mismatch("MCP-Protocol-Version header '${header}' does not match _meta protocolVersion '${meta.version}'") }
@@ -71,6 +71,8 @@ priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming) -> mcp.RequestMeta
     if msg.method == "tools/call" || msg.method == "prompts/get" || msg.method == "resources/read"
         || msg.method == "tasks/get" || msg.method == "tasks/update" || msg.method == "tasks/cancel"
         || mcp.names_event(msg.method) {
+        // Clients on the MCP TypeScript SDK 2.4 send no Mcp-Name on the events methods.
+        if lenient_events && mcp.names_event(msg.method) && header_of(req, "mcp-name").is_none() { return meta }
         let raw = header_of(req, "mcp-name") ?? fail mcp.mismatch("the Mcp-Name header is required for ${msg.method}")
         let name = mcp.decode_header_value(raw) ?? fail mcp.mismatch("the Mcp-Name header is not valid")
         let body_name = (msg.params.get_view(name_field) ?? std.json.Value.Null).as_str() ?? ""

@@ -1,0 +1,82 @@
+/// Which clients the Events extension is served for. No client known (December 2026) follows
+/// SEP-3415 in full, so `mcp.Server.events_compatibility = .KnownClients` adds the workarounds
+/// they need. Each names the client it's for, to be dropped once that client is fixed.
+namespace mcp
+
+@derive(Copy, Eq, std.Show)
+pub enum mcp.EventsCompatibility {
+    /// SEP-3415 for every client: the default.
+    Spec
+    /// The workarounds the known clients need, on top of the spec:
+    /// - ChatGPT's dialect for a client that calls itself `openai-mcp` (its `clientInfo.name`
+    ///   or `User-Agent`), unless it declares the extension: `events/list`, `events/subscribe`
+    ///   and `events/unsubscribe` on 2025 sessions too, `-32015` for `CallbackEndpointError`,
+    ///   `events/list` offering webhook delivery alone (and leaving out event types without
+    ///   it), and no `gap` or `terminated` envelopes.
+    /// - `capabilities.events` next to the extension on 2026-07-28 (and on ChatGPT's 2025
+    ///   sessions): ChatGPT and `@ai-sdk/mcp` 2.0 read only it.
+    /// - The event's `eventId` as its `webhook-id` for a client that doesn't declare the
+    ///   extension (ChatGPT, `@ai-sdk/mcp` 2.0) and for `@tanstack/ai-mcp` 1.3, which does:
+    ///   they refuse a delivery whose `webhook-id` isn't the `eventId`.
+    /// - The events methods without the `Mcp-Name` header, which clients on the MCP TypeScript
+    ///   SDK 2.4 (`@mastra/mcp` 2.10, `@ai-sdk/mcp` 2.0) don't send. One that doesn't match the
+    ///   event name is still refused.
+    KnownClients
+}
+
+/// ChatGPT's code for `CallbackEndpointError`, from the draft it implements.
+pub const mcp.CHATGPT_CALLBACK_ENDPOINT_ERROR: i64 = -32015
+
+/// Who a request comes from, as far as the Events workarounds care.
+pub struct mcp.EventsClient {
+    /// `clientInfo.name`.
+    pub name: str = ""
+    /// The HTTP `User-Agent`.
+    pub user_agent: str = ""
+    /// Whether it declares `io.modelcontextprotocol/events` in its capabilities.
+    pub declares: bool = false
+    /// Whether the request is a 2026-07-28 one.
+    pub modern: bool = false
+}
+
+/// The client of a request whose capabilities are `capabilities` (JSON text).
+pub fn mcp.events_client(capabilities: str, name: str, user_agent: str, modern: bool) -> mcp.EventsClient {
+    let caps = std.json.Value.parse(capabilities) ?? std.json.Value.Null
+    let declares = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.EVENTS_EXTENSION).is_some()
+    mcp.EventsClient { name: name.clone(), user_agent: user_agent.clone(), declares, modern }
+}
+
+/// Whether the client gets ChatGPT's dialect.
+pub fn mcp.chatgpt_dialect(server: mcp.Server, c: mcp.EventsClient) -> bool {
+    if server.events_compatibility is .Spec || c.declares { return false }
+    c.name.lower() == "openai-mcp" || c.user_agent.lower().starts_with("openai-mcp")
+}
+
+/// Whether the client's webhook deliveries carry the event's `eventId` as their `webhook-id`.
+pub fn mcp.webhook_event_ids(server: mcp.Server, c: mcp.EventsClient) -> bool {
+    if server.events_compatibility is .Spec { return false }
+    !c.declares || c.name.lower() == "tanstack-ai-mcp"
+}
+
+/// Whether `capabilities.events` goes next to the extension for the client.
+pub fn mcp.top_level_events(server: mcp.Server, c: mcp.EventsClient) -> bool {
+    if server.events_compatibility is .Spec { return false }
+    c.modern || mcp.chatgpt_dialect(server, c)
+}
+
+/// Whether the client is offered the Events extension: on 2026-07-28, and to ChatGPT's dialect
+/// on 2025 sessions.
+pub fn mcp.offers_events(server: mcp.Server, c: mcp.EventsClient) -> bool {
+    c.modern || mcp.chatgpt_dialect(server, c)
+}
+
+/// Whether `id` may be a `webhook-id`: 1 to 200 ASCII letters, digits, `_` and `-`.
+pub fn mcp.header_safe_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 200 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}

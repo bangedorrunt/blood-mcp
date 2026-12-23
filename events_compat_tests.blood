@@ -1,0 +1,127 @@
+namespace mcp
+
+priv fn known_clients_server() -> mcp.Server {
+    let s = mcp.conformance.server()
+    s.events_compatibility = .KnownClients
+    s
+}
+
+/// Initializes 2025 session `session` as client `name` with `User-Agent` `agent` and answers
+/// `method` with `params` (JSON members text) on it.
+priv fn on_2025(server: mcp.Server, session: str, name: str, agent: str, method: str, params: str) -> str needs { mcp.Features } fails { mcp.RpcError } {
+    mcp.Sessions.open(session)
+    mcp.Sessions.set_agent(session, "", agent)
+    let init = mcp.handle(server, session, 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"${name}\",\"version\":\"1\"}}}")?)
+    if method == "initialize" { return init }
+    let members = if params.ends_with(",") { params[0..params.len() - 1].clone() } else { params.clone() }
+    mcp.handle(server, session, 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"${method}\",\"params\":{${members}}}")?)
+}
+
+test "events compatibility: who gets which workaround" {
+    let spec = mcp.conformance.server()
+    let known = known_clients_server()
+    let chatgpt = mcp.EventsClient { name: "openai-mcp" }
+    let by_agent = mcp.EventsClient { user_agent: "openai-mcp/1.0.0 (Codex)" }
+    let declaring = mcp.EventsClient { name: "openai-mcp", declares: true }
+    assert !mcp.chatgpt_dialect(spec, chatgpt)
+    assert mcp.chatgpt_dialect(known, chatgpt)
+    assert mcp.chatgpt_dialect(known, by_agent)
+    assert !mcp.chatgpt_dialect(known, declaring)
+    assert !mcp.webhook_event_ids(spec, chatgpt)
+    assert mcp.webhook_event_ids(known, chatgpt)
+    assert !mcp.webhook_event_ids(known, mcp.EventsClient { name: "python", declares: true })
+    assert mcp.webhook_event_ids(known, mcp.EventsClient { name: "tanstack-ai-mcp", declares: true })
+    assert mcp.top_level_events(known, mcp.EventsClient { modern: true })
+    assert !mcp.top_level_events(spec, mcp.EventsClient { modern: true })
+    assert mcp.header_safe_id("evt_inc-1")
+    assert !mcp.header_safe_id("a b")
+    assert !mcp.header_safe_id("")
+}
+
+test "events compatibility: the spec has no Events on 2025 sessions, even for ChatGPT" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig { anonymous: true }) } {
+        let init = on_2025(mcp.conformance.server(), "s1", "openai-mcp", "", "initialize", "")?
+        assert !init.contains(mcp.EVENTS_EXTENSION)
+        let list = on_2025(mcp.conformance.server(), "s2", "openai-mcp", "", "events/list", "")?
+        assert list.contains("\"code\":-32601")
+    }
+}
+
+test "events compatibility: ChatGPT's dialect on a 2025 session" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig { anonymous: true }) } {
+        let server = known_clients_server()
+        let init = std.json.Value.parse(on_2025(server, "c1", "openai-mcp", "", "initialize", "")?)?
+        let caps = init.get("result")?.get("capabilities")?
+        assert caps.get("extensions")?.get_view(mcp.EVENTS_EXTENSION).is_some()
+        assert caps.get("events")?.encode() == "{}"
+        // Found by its User-Agent too.
+        let by_agent = on_2025(server, "c2", "something", "openai-mcp/1.0.0", "initialize", "")?
+        assert by_agent.contains("\"events\":{}")
+        let list = std.json.Value.parse(on_2025(server, "c3", "openai-mcp", "", "events/list", "")?)?
+        let events = list.get("result")?.get("events")?
+        // Webhook delivery alone, and the push-only type left out.
+        assert events.len() == 3
+        assert events.at(0)?.get("delivery")?.encode() == "[\"webhook\"]"
+        // Another client on a 2025 session has no Events.
+        let other = on_2025(server, "c4", "claude-code", "", "events/list", "")?
+        assert other.contains("\"code\":-32601")
+        assert !on_2025(server, "c5", "claude-code", "", "initialize", "")?.contains(mcp.EVENTS_EXTENSION)
+        // Other errors keep their codes.
+        let refused = on_2025(server, "c6", "openai-mcp", "", "events/subscribe", subscribe_params("http://127.0.0.1:9/in", 100, ""))?
+        assert refused.contains("\"code\":-32602")
+    }
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+        // CallbackEndpointError is ChatGPT's -32015.
+        let (gone, gone_port) = hook_listener()?
+        std.sys.Net.close_quiet(move gone)
+        let refused = on_2025(known_clients_server(), "c7", "openai-mcp", "", "events/subscribe", subscribe_params("http://127.0.0.1:${gone_port}/in", 100, ""))?
+        assert refused.contains("\"code\":-32015")
+    }
+}
+
+test "events compatibility: ChatGPT's webhook deliveries carry the eventId as webhook-id" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+        let (hooks, hook_port) = hook_listener()?
+        defer std.sys.Net.close_quiet(move hooks)
+        let url = "http://127.0.0.1:${hook_port}/in"
+        let secret = mcp.parse_webhook_secret(HOOK_SECRET)?
+        let (got, reply) = scope {
+            let receiver = fork { receive_hooks(hooks, secret, true, 0, 2, 10_000) }
+            let delivering = fork { mcp.deliver_webhooks() }
+            defer std.tasks.Task.cancel(move delivering)
+            let r = try on_2025(known_clients_server(), "g1", "openai-mcp", "", "events/subscribe", subscribe_params(url, 100, ""))
+            (std.tasks.Task.join_ok(move receiver), r)
+        }
+        let text = reply?
+        assert text.contains("\"id\":\"sub_")
+        assert got.len() == 3
+        for i in 1..3 {
+            let e = std.json.Value.parse(got[i].body)?
+            assert got[i].webhook_id == (e.get("eventId")?.as_str() ?? "")
+            assert got[i].signed
+        }
+    }
+}
+
+test "events compatibility: the events methods without Mcp-Name, for TypeScript SDK 2.4 clients" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (missing, mismatch, discover) = scope {
+            let server = fork { mcp.serve_http(known_clients_server(), mcp.HttpConfig { workers: 2 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let poll = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"events/poll\",\"params\":{\"name\":\"clock.tick\",${EV_META}}}"
+            let head = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: events/poll\r\n"
+            let a = exchange(port, "${head}Content-Length: ${poll.len()}\r\nConnection: close\r\n\r\n${poll}")
+            let b = exchange(port, "${head}Mcp-Name: other\r\nContent-Length: ${poll.len()}\r\nConnection: close\r\n\r\n${poll}")
+            let c = exchange(port, modern_post("server/discover", "", ""))
+            (a, b, c)
+        }
+        assert missing.status == 200
+        assert missing.body.contains("\"cursor\":")
+        assert mismatch.status == 400
+        assert mismatch.body.contains("\"code\":-32020")
+        assert discover.body.contains("\"events\":{}")
+    }
+}

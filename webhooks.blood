@@ -58,6 +58,10 @@ pub const mcp.WEBHOOK_MAX_BODY: u64 = 262_144
 pub struct mcp.WebhookCaller {
     /// `mcp.Principal` as JSON text, or `""` when unauthenticated.
     pub principal: str = ""
+    /// It gets ChatGPT's dialect (see `mcp.EventsCompatibility`).
+    pub chatgpt: bool = false
+    /// Its event deliveries carry the `eventId` as their `webhook-id`.
+    pub event_ids: bool = false
 }
 
 /// What `/health`-style monitoring may show of a subscription: no URL, secret or arguments.
@@ -151,6 +155,10 @@ priv struct Hook {
     recent: Vec<(u64, bool)> = []
     /// Bumped whenever the subscription is replaced, so a worker's late update is dropped.
     generation: u64 = 0
+    /// ChatGPT's dialect: no `gap` or `terminated` envelopes.
+    chatgpt: bool = false
+    /// Event deliveries carry the `eventId` as their `webhook-id`.
+    event_ids: bool = false
 }
 
 priv struct HookState {
@@ -186,6 +194,53 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
     fn workers() -> u64 { config.workers }
 
     fn subscribe(params: std.json.Value, caller: mcp.WebhookCaller) -> str fails { mcp.RpcError } {
+        mcp.subscribe_hook(config, state, params, caller) catch {
+            mcp.RpcError { code, message, data } => {
+                // ChatGPT knows CallbackEndpointError by the code of the draft it implements.
+                let c = if caller.chatgpt && code == mcp.CALLBACK_ENDPOINT_ERROR { mcp.CHATGPT_CALLBACK_ENDPOINT_ERROR } else { code }
+                fail mcp.RpcError { code: c, message, data }
+            },
+        }
+    }
+
+    fn unsubscribe(params: std.json.Value, caller: mcp.WebhookCaller) fails { mcp.RpcError } {
+        let owner = mcp.webhook_owner(config, caller)?
+        let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("name must be the event type's name")
+        let arguments = params.get("arguments") ?? std.json.Value.parse("{}") ?? std.json.Value.Null
+        if !arguments.is_object() { fail mcp.RpcError.invalid_params("arguments must be an object") }
+        let delivery = params.get_view("delivery") ?? fail mcp.RpcError.invalid_params("delivery must be an object")
+        let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.url is required")
+        let id = mcp.webhook_id(owner, url, name, arguments)
+        let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
+        if !removed { fail mcp.RpcError { code: mcp.NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
+    }
+
+    fn work() -> bool {
+        let job = mcp.take_job(config, state)
+        let .Some(j) = job else { return false }
+        match j {
+            .Check { id, generation, name, arguments, principal, position } => mcp.run_check(config, state, id, generation, name, arguments, principal, position),
+            .Post { id, generation, url, secrets, message } => mcp.run_post(config, state, id, generation, url, secrets, message),
+        }
+        true
+    }
+
+    fn list() -> Vec<mcp.WebhookInfo> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<mcp.WebhookInfo> = []
+            for k in s.hooks.keys_view() {
+                if s.hooks.get_view(k) is .Some(h) {
+                    out.push(mcp.WebhookInfo { id: h.id.clone(), name: h.name.clone(), active: h.active, refresh_before: mcp.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
+                }
+            }
+            out
+        }
+    }
+}
+
+/// `events/subscribe`: refreshes the caller's live subscription, or makes a new one.
+priv fn mcp.subscribe_hook(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcp.WebhookCaller) -> str needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
+    {
         let owner = mcp.webhook_owner(config, caller)?
         let sub = mcp.subscription_of(params)?
         let delivery = params.get_view("delivery") ?? fail mcp.RpcError.invalid_params("delivery must be an object")
@@ -226,6 +281,9 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
                     h.secret = secret.clone()
                 }
                 h.refresh_before = refresh_before
+                // A subscription keeps the dialect of its last subscribe.
+                h.chatgpt = caller.chatgpt
+                h.event_ids = caller.event_ids
                 if !h.active {
                     h.active = true
                     h.probe_at = 0
@@ -266,7 +324,7 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
             .Err(e) => fail e.rpc(),
         }
         let queue: Vec<Outgoing> = []
-        for o in read.events { queue.push(mcp.event_message(o)) }
+        for o in read.events { queue.push(mcp.event_message(o, caller.event_ids)) }
         let mono = std.sys.Clock.now()
         let hook = Hook {
             id: id.clone(),
@@ -282,6 +340,8 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
             queue,
             next_check: if read.has_more { mono } else { mono + t.check_ms * 1_000_000 },
             check_ms: t.check_ms,
+            chatgpt: caller.chatgpt,
+            event_ids: caller.event_ids,
         }
         std.sync.Shared.with_mutex(state) { mut s =>
             s.generation += 1
@@ -292,39 +352,6 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
         "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(mcp.rfc3339_ms(refresh_before))},\"cursor\":${mcp.cursor_json(read.start)},\"truncated\":${read.truncated}}"
     }
 
-    fn unsubscribe(params: std.json.Value, caller: mcp.WebhookCaller) fails { mcp.RpcError } {
-        let owner = mcp.webhook_owner(config, caller)?
-        let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("name must be the event type's name")
-        let arguments = params.get("arguments") ?? std.json.Value.parse("{}") ?? std.json.Value.Null
-        if !arguments.is_object() { fail mcp.RpcError.invalid_params("arguments must be an object") }
-        let delivery = params.get_view("delivery") ?? fail mcp.RpcError.invalid_params("delivery must be an object")
-        let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.url is required")
-        let id = mcp.webhook_id(owner, url, name, arguments)
-        let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
-        if !removed { fail mcp.RpcError { code: mcp.NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
-    }
-
-    fn work() -> bool {
-        let job = mcp.take_job(config, state)
-        let .Some(j) = job else { return false }
-        match j {
-            .Check { id, generation, name, arguments, principal, position } => mcp.run_check(config, state, id, generation, name, arguments, principal, position),
-            .Post { id, generation, url, secrets, message } => mcp.run_post(config, state, id, generation, url, secrets, message),
-        }
-        true
-    }
-
-    fn list() -> Vec<mcp.WebhookInfo> {
-        std.sync.Shared.with_mutex(state) { mut s =>
-            let out: Vec<mcp.WebhookInfo> = []
-            for k in s.hooks.keys_view() {
-                if s.hooks.get_view(k) is .Some(h) {
-                    out.push(mcp.WebhookInfo { id: h.id.clone(), name: h.name.clone(), active: h.active, refresh_before: mcp.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
-                }
-            }
-            out
-        }
-    }
 }
 
 /// Runs webhook deliveries until the enclosing task scope is cancelled: `mcp.serve_http` calls
@@ -469,14 +496,16 @@ priv fn mcp.pre_verified(config: mcp.WebhookConfig, url: str) -> bool {
     false
 }
 
-/// The message delivering event `o`.
-priv fn mcp.event_message(o: mcp.EventOccurrence) -> Outgoing needs { std.sys.Random } {
+/// The message delivering event `o`. With `event_ids` its `webhook-id` is the event's id (when
+/// header-safe), else a fresh one per message.
+priv fn mcp.event_message(o: mcp.EventOccurrence, event_ids: bool) -> Outgoing needs { std.sys.Random } {
     let body = mcp.occurrence_json(o, true)
     if body.len() > mcp.WEBHOOK_MAX_BODY {
         // Too large to send: the client learns of the skipped event as a gap.
         return Outgoing { kind: "gap", body: "{\"type\":\"gap\",\"cursor\":${mcp.cursor_json(o.cursor)}}", webhook_id: "msg_gap_${mcp.random_token(18)}", cursor: o.cursor.clone() }
     }
-    Outgoing { kind: "event", body, webhook_id: "msg_${mcp.random_token(18)}", cursor: o.cursor.clone() }
+    let id = if event_ids && mcp.header_safe_id(o.event_id) { o.event_id.clone() } else { "msg_${mcp.random_token(18)}" }
+    Outgoing { kind: "event", body, webhook_id: id, cursor: o.cursor.clone() }
 }
 
 /// `deliveryStatus` of a refreshed subscription; `active` is what it was before the refresh.
@@ -621,10 +650,14 @@ priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
         let now = std.sys.Clock.now()
         match got {
             .Ok(r) => {
-                if r.truncated {
+                if r.truncated && !h.chatgpt {
                     h.queue.push(Outgoing { kind: "gap", body: "{\"type\":\"gap\",\"cursor\":${mcp.cursor_json(r.start)}}", webhook_id: "msg_gap_${mcp.random_token(18)}", cursor: r.start.clone() })
                 }
-                for o in r.events { h.queue.push(mcp.event_message(o)) }
+                for o in r.events {
+                    let m = mcp.event_message(o, h.event_ids)
+                    // ChatGPT takes no control envelopes.
+                    if !(h.chatgpt && m.kind != "event") { h.queue.push(m) }
+                }
                 h.position = r.end.clone()
                 // Nothing to deliver: the watermark is the position read up to.
                 if h.queue.is_empty() { h.watermark = r.end.clone() }
@@ -632,7 +665,8 @@ priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
             },
             .Err(e) => {
                 if !e.recoverable() {
-                    // The subscription ends, then the endpoint is told.
+                    // The subscription ends, then the endpoint is told (ChatGPT takes no envelope).
+                    if h.chatgpt { return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None }
                     return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.Some((h.url.clone(), [h.secret.clone()], e.rpc()))
                 }
                 h.next_check = now + h.check_ms * 1_000_000

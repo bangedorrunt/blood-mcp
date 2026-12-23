@@ -27,6 +27,9 @@ pub struct mcp.Server {
     pub apps: bool = false
     /// How often an Events push stream sends a heartbeat when the client suggests no interval.
     pub event_heartbeat_ms: u64 = 30_000
+    /// SEP-3415 for every client, or the workarounds the known clients need (see
+    /// `mcp.EventsCompatibility`).
+    pub events_compatibility: mcp.EventsCompatibility = .Spec
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -125,12 +128,12 @@ pub fn mcp.handle(server: mcp.Server, session: str, stream: u64, msg: mcp.Incomi
 
 /// The capabilities this server advertises on a 2025 session, from what its layers offer.
 pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
-    mcp.capabilities_for(server, false)
+    mcp.capabilities_for(server, mcp.EventsClient {})
 }
 
-/// The capabilities this server advertises; `modern` (2026-07-28) adds the extensions only that
-/// revision has (Events).
-pub fn mcp.capabilities_for(server: mcp.Server, modern: bool) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
+/// The capabilities this server advertises to `client`: Events on 2026-07-28 (and to ChatGPT's
+/// dialect on 2025 sessions, with `events_compatibility = .KnownClients`).
+pub fn mcp.capabilities_for(server: mcp.Server, client: mcp.EventsClient) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
     let lc = if server.list_changed { "true" } else { "false" }
     let parts: Vec<str> = ["\"logging\":{}"]
     let has_prompts = mcp.Prompts.list().len() > 0
@@ -143,8 +146,10 @@ pub fn mcp.capabilities_for(server: mcp.Server, modern: bool) -> str needs { mcp
     if server.tasks { extensions.push("\"${mcp.TASKS_EXTENSION}\":{}") }
     if !server.skills.is_empty() { extensions.push("\"${mcp.SKILLS_EXTENSION}\":{\"directoryRead\":true}") }
     if server.apps { extensions.push("\"${mcp.APPS_EXTENSION}\":{}") }
-    if modern && mcp.Events.list().len() > 0 { extensions.push("\"${mcp.EVENTS_EXTENSION}\":{}") }
+    let events = mcp.offers_events(server, client) && mcp.Events.list().len() > 0
+    if events { extensions.push("\"${mcp.EVENTS_EXTENSION}\":{}") }
     if !extensions.is_empty() { parts.push("\"extensions\":{${std.text.join(extensions, ",")}}") }
+    if events && mcp.top_level_events(server, client) { parts.push("\"events\":{}") }
     "{${std.text.join(parts, ",")}}"
 }
 
@@ -241,8 +246,38 @@ pub fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.jso
             mcp.Sessions.set_log_level(ctx.session, level)
             "{}"
         },
+        "events/list" | "events/subscribe" | "events/unsubscribe" => {
+            // The 2025 revision has no Events, except for ChatGPT's dialect.
+            if !mcp.session_chatgpt(server, ctx) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "method not found: ${method}" } }
+            match method {
+                "events/list" => events_list(mcp.Webhooks.enabled(), true),
+                "events/subscribe" => mcp.Webhooks.subscribe(params, mcp.session_caller(server, ctx))?,
+                _ => {
+                    mcp.Webhooks.unsubscribe(params, mcp.session_caller(server, ctx))?
+                    "{}"
+                },
+            }
+        },
         _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "method not found: ${method}" },
     }
+}
+
+/// The client of 2025 session `session`.
+pub fn mcp.session_events_client(session: str) -> mcp.EventsClient needs { mcp.Sessions } {
+    let (name, agent) = mcp.Sessions.agent(session)
+    mcp.events_client(mcp.Sessions.client_capabilities(session), name, agent, false)
+}
+
+/// Whether a 2025 session's client gets ChatGPT's Events dialect, which has the events methods
+/// there.
+priv fn mcp.session_chatgpt(server: mcp.Server, ctx: mcp.Ctx) -> bool needs { mcp.Sessions, mcp.Events } {
+    !ctx.modern && !mcp.Events.list().is_empty() && mcp.chatgpt_dialect(server, mcp.session_events_client(ctx.session))
+}
+
+/// The webhook caller of a 2025 session's request.
+priv fn mcp.session_caller(server: mcp.Server, ctx: mcp.Ctx) -> mcp.WebhookCaller needs { mcp.Sessions } {
+    let c = mcp.session_events_client(ctx.session)
+    mcp.WebhookCaller { principal: mcp.Sessions.principal(ctx.session, ctx.stream), chatgpt: mcp.chatgpt_dialect(server, c), event_ids: mcp.webhook_event_ids(server, c) }
 }
 
 priv fn mcp.initialize(server: mcp.Server, ctx: mcp.Ctx, params: std.json.Value) -> str needs { mcp.Features } fails { mcp.RpcError } {
@@ -253,7 +288,9 @@ priv fn mcp.initialize(server: mcp.Server, ctx: mcp.Ctx, params: std.json.Value)
         .None => "{}",
     }
     mcp.Sessions.set_client(ctx.session, version, caps)
-    let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcp.capabilities(server)},\"serverInfo\":${std.json.encode(server.info)}"
+    let name = ((params.get_view("clientInfo") ?? std.json.Value.Null).get_view("name") ?? std.json.Value.Null).as_str() ?? ""
+    mcp.Sessions.set_agent(ctx.session, name, "")
+    let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcp.capabilities_for(server, mcp.session_events_client(ctx.session))},\"serverInfo\":${std.json.encode(server.info)}"
     if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
     out.push("}")
     out

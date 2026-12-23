@@ -338,11 +338,14 @@ pub fn mcp.offered_modes(t: mcp.EventType, webhooks: bool) -> Vec<mcp.Delivery> 
     out
 }
 
-/// The `events/list` result.
-pub fn mcp.events_list(webhooks: bool) -> str needs { mcp.Events } {
+/// The `events/list` result. ChatGPT's dialect (`chatgpt`) takes webhook delivery alone, and
+/// its own examples list only that: an event type offers webhook alone, and one without it
+/// isn't listed.
+priv fn mcp.events_list(webhooks: bool, chatgpt: bool) -> str needs { mcp.Events } {
     let listed: Vec<str> = []
     for t in mcp.Events.list() {
         let modes = mcp.offered_modes(t, webhooks)
+        if chatgpt { modes = if modes.contains(mcp.Delivery.Webhook) { [mcp.Delivery.Webhook] } else { [] } }
         if modes.is_empty() { continue }
         listed.push(mcp.descriptor_json(t, modes))
     }
