@@ -365,7 +365,7 @@ pub layer mcp.conformance.Completions: mcp.Completions {
 }
 
 /// Every fixture, as one provider.
-pub bundle mcp.conformance.Fixtures = { mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions }
+pub bundle mcp.conformance.Fixtures = { mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions, mcp.conformance.Events }
 
 pub fn mcp.conformance.server() -> mcp.Server {
     mcp.Server {

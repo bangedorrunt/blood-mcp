@@ -1,0 +1,80 @@
+/// Event types the tests and the conformance server serve.
+namespace mcp
+
+/// `clock.tick`'s payload.
+@derive(Copy, std.Json, mcp.JsonSchema)
+pub struct mcp.conformance.Tick {
+    /// The tick's number: the epoch time in `every_ms` units.
+    pub tick: u64
+}
+
+/// `clock.tick`'s arguments.
+@derive(Copy, std.Json, mcp.JsonSchema)
+pub struct mcp.conformance.TickArgs {
+    /// How often it ticks, in milliseconds (1000 when unset).
+    pub every_ms: Option<u64> = .None
+}
+
+/// The event types:
+/// - `clock.tick` fires every second (or every `every_ms`); its cursor is the last tick it reported.
+/// - `test.flaky` reads its position, then fails every later check with an upstream error.
+/// - `test.revoked` reads its position, then refuses every later check (`Forbidden`).
+/// - `test.push_only` offers push alone.
+pub layer mcp.conformance.Events: mcp.Events needs { std.sys.Clock } {
+    fn list() -> Vec<mcp.EventType> {
+        [
+            mcp.EventType { name: "clock.tick", description: "Fires every second", input_schema: mcp.conformance.TickArgs.json_schema(), payload_schema: mcp.conformance.Tick.json_schema(), poll_ms: 1_000, check_ms: 200 },
+            mcp.EventType { name: "test.flaky", description: "Fails after its first read", check_ms: 200 },
+            mcp.EventType { name: "test.revoked", description: "Refuses after its first read", check_ms: 200 },
+            mcp.EventType { name: "test.push_only", description: "Push alone", delivery: [mcp.Delivery.Push], check_ms: 200 },
+        ]
+    }
+    fn validate(name: str, arguments: std.json.Value) fails { mcp.EventError } {
+        if name == "clock.tick" {
+            let _ = mcp.event_args<mcp.conformance.TickArgs>(arguments)?
+            return
+        }
+        if !(name == "test.flaky" || name == "test.revoked" || name == "test.push_only") { fail mcp.EventError.NotFound }
+    }
+    fn check(req: mcp.EventRequest) -> mcp.EventBatch fails { mcp.EventError } {
+        match req.name {
+            "clock.tick" => mcp.conformance.ticks(req)?,
+            "test.flaky" => {
+                if req.cursor.is_none() { return mcp.EventBatch { cursor: .Some("0") } }
+                fail mcp.EventError.Upstream { message: "the upstream is down", data: "" }
+            },
+            "test.revoked" => {
+                if req.cursor.is_none() { return mcp.EventBatch { cursor: .Some("0") } }
+                fail mcp.EventError.Forbidden { reason: "access revoked" }
+            },
+            "test.push_only" => mcp.EventBatch { cursor: .Some("0") },
+            _ => fail mcp.EventError.NotFound,
+        }
+    }
+}
+
+/// `clock.tick`: the ticks since the cursor, at most `max_events` of them.
+pub fn mcp.conformance.ticks(req: mcp.EventRequest) -> mcp.EventBatch needs { std.sys.Clock } fails { mcp.EventError } {
+    let args = mcp.event_args<mcp.conformance.TickArgs>(req.arguments)?
+    let every = args.every_ms ?? 1_000
+    if every == 0 { fail mcp.EventError.InvalidParams { message: "everyMs must be at least 1" } }
+    let now_ms = std.sys.Clock.wall().ns.to_u64() / 1_000_000
+    let current = now_ms / every
+    let .Some(c) = req.cursor else { return mcp.EventBatch { cursor: .Some("${current}") } }
+    let from = std.num.parse_u64(c) ?? fail mcp.EventError.InvalidParams { message: "not a clock.tick cursor" }
+    let floor = match req.max_age_ms {
+        .Some(age) => if now_ms > age { (now_ms - age) / every } else { 0 },
+        .None => 0,
+    }
+    let start = if from < floor { floor } else { from }
+    if start >= current { return mcp.EventBatch { cursor: .Some("${start}"), truncated: start > from } }
+    let up_to = if current - start > req.max_events { start + req.max_events } else { current }
+    let events: Vec<mcp.EventEmit> = []
+    let i = start + 1
+    while i <= up_to {
+        let at = std.time.format_rfc3339(std.time.Timestamp { ns: (i * every * 1_000_000).to_i64() })
+        events.push(mcp.EventEmit { data: std.json.encode(mcp.conformance.Tick { tick: i }), event_id: "${i}", timestamp: at, cursor: .Some("${i}") })
+        i += 1
+    }
+    mcp.EventBatch { events, cursor: .Some("${up_to}"), truncated: start > from, has_more: up_to < current }
+}

@@ -104,6 +104,7 @@ priv fn mcp.modern_method(method: str) -> bool {
         || method == "prompts/list" || method == "prompts/get" || method == "completion/complete"
         || method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel"
         || method == "skills/list" || method == "skills/get" || method == "resources/directory/read"
+        || method == "events/list" || method == "events/poll"
 }
 
 /// The methods whose results carry caching hints.
@@ -122,6 +123,7 @@ priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, me
     let method = msg.method
     if !mcp.modern_method(method) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
     if method.starts_with("tasks/") && !server.tasks { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
+    if method.starts_with("events/") && mcp.Events.list().is_empty() { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
     let needed = mcp.method_capability(method)
     if !needed.is_empty() {
         let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
@@ -157,6 +159,10 @@ priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, me
     }
     let result = if method == "server/discover" {
         mcp.discover_result(server)
+    } else if method == "events/list" {
+        mcp.events_list(false)
+    } else if method == "events/poll" {
+        mcp.events_poll(msg.params, if stream > 0 { mcp.Sessions.principal("", stream) } else { "" })?
     } else if method.starts_with("tasks/") {
         mcp.task_method(ctx, method, msg.params)?
     } else if method == "tools/call" && server.tasks && mcp.runs_as_task(server, ctx, msg.params)? {
@@ -224,9 +230,9 @@ pub fn mcp.with_fields(object: str, fields: str) -> str {
 }
 
 /// The `server/discover` result, before the envelope.
-priv fn mcp.discover_result(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+priv fn mcp.discover_result(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
     let versions = mcp.supported_versions().map { v => std.json.encode(v) }
-    let out = "{\"supportedVersions\":[${std.text.join(versions, ",")}],\"capabilities\":${mcp.capabilities(server)}"
+    let out = "{\"supportedVersions\":[${std.text.join(versions, ",")}],\"capabilities\":${mcp.capabilities_for(server, true)}"
     if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
     out.push("}")
     out

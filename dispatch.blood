@@ -25,6 +25,8 @@ pub struct mcp.Server {
     pub skills: Vec<mcp.Skill> = []
     /// Whether the server offers MCP Apps views (`io.modelcontextprotocol/ui`).
     pub apps: bool = false
+    /// How often an Events push stream sends a heartbeat when the client suggests no interval.
+    pub event_heartbeat_ms: u64 = 30_000
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -50,7 +52,7 @@ pub struct mcp.Incoming {
 }
 
 /// Everything a server needs while it answers.
-pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Sessions, std.sys.Clock }
+pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Events, mcp.Sessions, std.sys.Clock, std.sys.Random }
 
 /// Parses one JSON-RPC message. Fails `PARSE_ERROR` for text that isn't JSON and
 /// `INVALID_REQUEST` for JSON that isn't a JSON-RPC 2.0 message. Batches aren't part of MCP
@@ -121,8 +123,14 @@ pub fn mcp.handle(server: mcp.Server, session: str, stream: u64, msg: mcp.Incomi
     }
 }
 
-/// The capabilities this server advertises, from what its layers offer.
-pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+/// The capabilities this server advertises on a 2025 session, from what its layers offer.
+pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
+    mcp.capabilities_for(server, false)
+}
+
+/// The capabilities this server advertises; `modern` (2026-07-28) adds the extensions only that
+/// revision has (Events).
+pub fn mcp.capabilities_for(server: mcp.Server, modern: bool) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
     let lc = if server.list_changed { "true" } else { "false" }
     let parts: Vec<str> = ["\"logging\":{}"]
     let has_prompts = mcp.Prompts.list().len() > 0
@@ -135,6 +143,7 @@ pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resour
     if server.tasks { extensions.push("\"${mcp.TASKS_EXTENSION}\":{}") }
     if !server.skills.is_empty() { extensions.push("\"${mcp.SKILLS_EXTENSION}\":{\"directoryRead\":true}") }
     if server.apps { extensions.push("\"${mcp.APPS_EXTENSION}\":{}") }
+    if modern && mcp.Events.list().len() > 0 { extensions.push("\"${mcp.EVENTS_EXTENSION}\":{}") }
     if !extensions.is_empty() { parts.push("\"extensions\":{${std.text.join(extensions, ",")}}") }
     "{${std.text.join(parts, ",")}}"
 }

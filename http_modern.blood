@@ -35,6 +35,10 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
         mcp.listen(server, fd, msg)
         return false
     }
+    if msg.method == "events/stream" {
+        mcp.stream_events(server, fd, msg, principal)
+        return false
+    }
     if streams_messages(msg.method) && (!mcp.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
         write_head(fd, 200, SSE_HEAD)
         let stream = mcp.Sessions.open_stream("", .Events(fd))
@@ -65,7 +69,8 @@ priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming) -> mcp.RequestMeta
     if method != msg.method { fail mcp.mismatch("Mcp-Method header '${method}' does not match body method '${msg.method}'") }
     let name_field = if msg.method == "resources/read" { "uri" } else if msg.method.starts_with("tasks/") { "taskId" } else { "name" }
     if msg.method == "tools/call" || msg.method == "prompts/get" || msg.method == "resources/read"
-        || msg.method == "tasks/get" || msg.method == "tasks/update" || msg.method == "tasks/cancel" {
+        || msg.method == "tasks/get" || msg.method == "tasks/update" || msg.method == "tasks/cancel"
+        || mcp.names_event(msg.method) {
         let raw = header_of(req, "mcp-name") ?? fail mcp.mismatch("the Mcp-Name header is required for ${msg.method}")
         let name = mcp.decode_header_value(raw) ?? fail mcp.mismatch("the Mcp-Name header is not valid")
         let body_name = (msg.params.get_view(name_field) ?? std.json.Value.Null).as_str() ?? ""
@@ -228,4 +233,32 @@ pub fn mcp.filter_json(filter: mcp.ListenFilter) -> str {
         parts.push("\"taskIds\":[${std.text.join(list, ",")}]")
     }
     "{${std.text.join(parts, ",")}}"
+}
+
+/// The Events methods that name an event type, and so carry `Mcp-Name`.
+pub fn mcp.names_event(method: str) -> bool {
+    method == "events/poll" || method == "events/stream" || method == "events/subscribe" || method == "events/unsubscribe"
+}
+
+/// Serves an `events/stream` push subscription on `fd` until the client goes away or the
+/// subscription ends. An invalid subscription is answered at once with its JSON-RPC error.
+priv fn mcp.stream_events(server: mcp.Server, fd: i32, msg: mcp.Incoming, principal: str) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if mcp.Events.list().is_empty() {
+        write_response(fd, 404, "application/json", mcp.error_response(msg.id, mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: events/stream" }), "")
+        return
+    }
+    let opened = try mcp.open_push(msg.params, principal, server.event_heartbeat_ms)
+    let start = match opened {
+        .Ok(s) => s,
+        .Err(e) => {
+            write_response(fd, mcp.status_for(e.code), "application/json", mcp.error_response(msg.id, e), "")
+            return
+        },
+    }
+    write_head(fd, 200, SSE_HEAD)
+    let last = mcp.push_events(start, msg.id, principal, { text => write_raw(fd, "data: ${text}\n\n") }, { =>
+        let _ = wait_readable(fd, 100)
+        peer_closed(fd)
+    })
+    if !last.is_empty() { let _ = write_raw(fd, "data: ${last}\n\n") }
 }

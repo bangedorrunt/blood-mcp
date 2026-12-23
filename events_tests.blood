@@ -1,0 +1,232 @@
+namespace mcp
+
+const EV_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/events\":{}}}}"
+
+priv fn ev_modern(method: str, params: str) -> mcp.ModernReply needs { mcp.Features } fails { mcp.RpcError } {
+    let text = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":{${params}${EV_META}}}"
+    let msg = mcp.parse(text)?
+    let meta = mcp.request_meta(msg)?
+    mcp.handle_modern(mcp.conformance.server(), 0, msg, meta)
+}
+
+priv fn ev_result(method: str, params: str) -> std.json.Value needs { mcp.Features } fails { mcp.RpcError, std.json.Bad, NotFound } {
+    std.json.Value.parse(ev_modern(method, params)?.body)?.get("result")?
+}
+
+priv fn now_tick() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+}
+
+test "events: server/discover declares the extension on 2026-07-28, initialize doesn't" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let d = ev_result("server/discover", "")?
+        assert d.get("capabilities")?.get("extensions")?.get_view(mcp.EVENTS_EXTENSION).is_some()
+        assert !mcp.capabilities(mcp.conformance.server()).contains(mcp.EVENTS_EXTENSION)
+    }
+}
+
+test "events: events/list lists each type with its modes and schemas" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = ev_result("events/list", "")?
+        assert r.get("resultType")?.as_str() == .Some("complete")
+        let tick = r.get("events")?.at(0)?
+        assert tick.get("name")?.as_str() == .Some("clock.tick")
+        assert tick.get("description")?.as_str() == .Some("Fires every second")
+        // Webhook delivery needs webhooks set up.
+        assert tick.get("delivery")?.encode() == "[\"poll\",\"push\"]"
+        assert tick.get("inputSchema")?.get("type")?.as_str() == .Some("object")
+        assert tick.get("payloadSchema")?.get("properties")?.get_view("tick").is_some()
+        assert r.get("events")?.at(3)?.get("delivery")?.encode() == "[\"push\"]"
+    }
+}
+
+test "events: a poll with no cursor starts from now; with one it reads what happened since" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let first = ev_result("events/poll", "\"name\":\"clock.tick\",\"arguments\":{},")?
+        assert first.get("events")?.len() == 0
+        assert first.get("nextPollMs")?.as_u64() == .Some(1_000)
+        assert first.get("truncated")?.as_bool() == .Some(false)
+        let now = std.num.parse_u64(first.get("cursor")?.as_str() ?? "") ?? 0
+        assert now >= now_tick() - 1
+        let from = now - 3
+        let later = ev_result("events/poll", "\"name\":\"clock.tick\",\"cursor\":\"${from}\",")?
+        let events = later.get("events")?
+        assert events.len() >= 3
+        let e = events.at(0)?
+        assert e.get("eventId")?.as_str() == .Some("${from + 1}")
+        assert e.get("name")?.as_str() == .Some("clock.tick")
+        assert e.get("data")?.get("tick")?.as_u64() == .Some(from + 1)
+        assert e.get("timestamp")?.as_str() == .Some(std.time.format_rfc3339(std.time.Timestamp { ns: ((from + 1) * 1_000_000_000).to_i64() }))
+        // A poll result carries the cursor on the result, not on each event.
+        assert e.get_view("cursor").is_none()
+        assert later.get("hasMore")?.as_bool() == .Some(false)
+        let capped = ev_result("events/poll", "\"name\":\"clock.tick\",\"cursor\":\"${from}\",\"maxEvents\":2,")?
+        assert capped.get("events")?.len() == 2
+        assert capped.get("cursor")?.as_str() == .Some("${from + 2}")
+        assert capped.get("hasMore")?.as_bool() == .Some(true)
+    }
+}
+
+test "events: maxAgeMs skips older events and says truncated" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let from = now_tick() - 100
+        let r = ev_result("events/poll", "\"name\":\"clock.tick\",\"cursor\":\"${from}\",\"maxAgeMs\":2000,")?
+        assert r.get("truncated")?.as_bool() == .Some(true)
+        assert r.get("events")?.len() <= 3
+    }
+}
+
+test "events: poll errors are SEP-3415's codes" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let unknown = ev_modern("events/poll", "\"name\":\"nope\",")?
+        assert unknown.body.contains("\"code\":-32023")
+        assert unknown.body.contains("\"data\":{\"kind\":\"event\"}")
+        let push_only = ev_modern("events/poll", "\"name\":\"test.push_only\",")?
+        assert push_only.body.contains("\"code\":-32026")
+        assert push_only.body.contains("\"data\":{\"feature\":\"deliveryMode\",\"value\":\"poll\"}")
+        let bad_args = ev_modern("events/poll", "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":\"x\"},")?
+        assert bad_args.body.contains("\"code\":-32602")
+        let bad_cursor = ev_modern("events/poll", "\"name\":\"clock.tick\",\"cursor\":7,")?
+        assert bad_cursor.body.contains("\"code\":-32602")
+        let upstream = ev_modern("events/poll", "\"name\":\"test.flaky\",\"cursor\":\"0\",")?
+        assert upstream.body.contains("\"code\":-32603")
+        let forbidden = ev_modern("events/poll", "\"name\":\"test.revoked\",\"cursor\":\"0\",")?
+        assert forbidden.body.contains("\"code\":-32024")
+    }
+}
+
+test "events: a server without event types has no events methods" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions, mcp.Events.None } {
+        let r = ev_modern("events/list", "")?
+        assert r.status == 404
+        let d = ev_result("server/discover", "")?
+        assert !d.encode().contains(mcp.EVENTS_EXTENSION)
+    }
+}
+
+/// An `events/stream` request with its headers; `name` empty leaves out `Mcp-Name`.
+priv fn stream_request(name: str, params: str) -> str {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"events/stream\",\"params\":{${params}${EV_META}}}"
+    let named = if name.is_empty() { "" } else { "Mcp-Name: ${name}\r\n" }
+    "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}MCP-Protocol-Version: 2026-07-28\r\nMcp-Method: events/stream\r\n${named}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+}
+
+/// Opens a push stream on the server at `port` and reads until `frames` SSE events arrived or
+/// the server closed it. Then closes it.
+priv fn read_stream(port: u16, request: str, frames: u64) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    let out = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Net.recv_upto(fd, mut out, 65536)?
+        if n == 0 { break }
+        let text = std.text.from_utf8_lossy(out.view_of())
+        if text.split("\ndata: ").len() > frames { break }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// `read_stream`, with an I/O failure read as `""`.
+priv fn stream_text(port: u16, request: str, frames: u64) -> str needs { std.sys.Net } {
+    (try read_stream(port, request, frames)).ok() ?? ""
+}
+
+/// The JSON of each `data:` line of an SSE body.
+priv fn sse_messages(text: str) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for line in text.lines() {
+        if line.starts_with("data: ") {
+            if (try std.json.Value.parse(line[6..line.len()])).ok() is .Some(v) { out.push(v) }
+        }
+    }
+    out
+}
+
+priv fn method_of(v: std.json.Value) -> str {
+    (v.get_view("method") ?? std.json.Value.Null).as_str() ?? ""
+}
+
+test "events: a push stream confirms, delivers events and heartbeats, each tagged with its id" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let text = with_server { port =>
+            stream_text(port, stream_request("clock.tick", "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":100},\"cursor\":null,\"heartbeatMs\":1000,"), 8)
+        }?
+        assert text.starts_with("HTTP/1.1 200")
+        assert text.contains("Content-Type: text/event-stream")
+        let msgs = sse_messages(text)
+        assert msgs.len() >= 8
+        let active = msgs[0].clone()
+        assert method_of(active) == "notifications/events/active"
+        assert active.get("params")?.get("heartbeatMs")?.as_u64() == .Some(1_000)
+        assert active.get("params")?.get("truncated")?.as_bool() == .Some(false)
+        assert active.get("params")?.get("_meta")?.get(mcp.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        let start = std.num.parse_u64(active.get("params")?.get("cursor")?.as_str() ?? "") ?? 0
+        let ev = msgs[1].clone()
+        assert method_of(ev) == "notifications/events/event"
+        let p = ev.get("params")?
+        assert p.get("name")?.as_str() == .Some("clock.tick")
+        assert p.get("data")?.get("tick")?.as_u64() == .Some(start + 1)
+        assert p.get("cursor")?.as_str() == .Some("${start + 1}")
+        assert p.get("_meta")?.get(mcp.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+        // Events arrive in order, each one after the last.
+        let ticks: Vec<u64> = []
+        for m in msgs {
+            if method_of(m) == "notifications/events/event" { ticks.push(m.get("params")?.get("data")?.get("tick")?.as_u64() ?? 0) }
+        }
+        for i in 1..ticks.len() { assert ticks[i] == ticks[i - 1] + 1 }
+    }
+}
+
+test "events: a quiet push stream heartbeats with its cursor" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let text = with_server { port =>
+            stream_text(port, stream_request("clock.tick", "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":3600000},\"heartbeatMs\":1000,"), 2)
+        }?
+        let msgs = sse_messages(text)
+        assert msgs.len() >= 2
+        assert method_of(msgs[1]) == "notifications/events/heartbeat"
+        assert msgs[1].get("params")?.get("cursor")?.as_str() == msgs[0].get("params")?.get("cursor")?.as_str()
+        assert msgs[1].get("params")?.get("_meta")?.get(mcp.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+    }
+}
+
+test "events: an upstream failure is reported and the stream goes on; revoked access ends it" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (flaky, revoked) = with_server { port =>
+            let a = stream_text(port, stream_request("test.flaky", "\"name\":\"test.flaky\","), 3)
+            let b = stream_text(port, stream_request("test.revoked", "\"name\":\"test.revoked\","), 10)
+            (a, b)
+        }?
+        let f = sse_messages(flaky)
+        assert f.len() >= 3
+        assert method_of(f[1]) == "notifications/events/error"
+        assert method_of(f[2]) == "notifications/events/error"
+        assert f[1].get("params")?.get("error")?.get("code")?.as_i64() == .Some(-32603)
+        let r = sse_messages(revoked)
+        assert r.len() == 3
+        assert method_of(r[1]) == "notifications/events/terminated"
+        assert r[1].get("params")?.get("error")?.get("code")?.as_i64() == .Some(-32024)
+        // The server ended it, so the final frame is the result.
+        assert r[2].get("id")?.as_u64() == .Some(9)
+        assert r[2].get("result")?.get("resultType")?.as_str() == .Some("complete")
+        assert r[2].get("result")?.get("_meta")?.get(mcp.SUBSCRIPTION_ID_META)?.as_u64() == .Some(9)
+    }
+}
+
+test "events: an invalid push subscription is answered at once, with no stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (unknown, missing_name, mismatch) = with_server { port =>
+            (exchange(port, stream_request("nope", "\"name\":\"nope\",")),
+             exchange(port, stream_request("", "\"name\":\"clock.tick\",")),
+             exchange(port, stream_request("test.flaky", "\"name\":\"clock.tick\",")))
+        }?
+        assert unknown.status == 200
+        assert unknown.head.contains("application/json")
+        assert unknown.body.contains("\"code\":-32023")
+        assert missing_name.status == 400
+        assert missing_name.body.contains("\"code\":-32020")
+        assert mismatch.status == 400
+        assert mismatch.body.contains("\"code\":-32020")
+    }
+}

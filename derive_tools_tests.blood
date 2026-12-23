@@ -133,7 +133,7 @@ test "derive: missing or mistyped arguments are invalid params" {
 }
 
 test "derive: a tool's ToolError becomes an error result through the server" {
-    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
         let server = mcp.Server { info: mcp.Implementation { name: "weather", version: "1" } }
         let reply = mcp.handle(server, "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"forecast\",\"arguments\":{\"city\":\"Atlantis\",\"days\":1}}}")?)
         assert reply == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no forecast under water\"}],\"isError\":true}}"
