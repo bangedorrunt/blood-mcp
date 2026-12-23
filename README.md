@@ -23,7 +23,8 @@ says, with no expected failures:
 The official SDKs interoperate both ways, their clients against this server and this client
 against their servers: the Python SDK (`mcp` 1.30.0) on 2025-11-25, and the TypeScript SDK v2
 (`@modelcontextprotocol/client` and `/server` 2.6.0) on both revisions, multi-round input
-included. All of this runs
+and Skills included: its skills client verifies every file this server publishes, and this
+client loads and verifies its skill catalog. All of this runs
 inside `blood test`; see [Testing](#testing).
 
 ## A server
@@ -443,7 +444,7 @@ blood check && blood lint
 | `readme_tests.blood` | The examples in this README |
 | `conformance_tests.blood` | The conformance kit in Docker: 2025-11-25, `server-sse-polling`, 2026-07-28, Tasks, Skills |
 | `client_conformance_tests.blood` | The kit's client scenarios, run with `npx` on the host |
-| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions |
+| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions, Skills included |
 | `python_sdk_tests.blood` | The Python SDK in Docker: its client against the fixtures and a derived service (the SDK checks structured content against the output schema), and this client against its server, elicitation and sampling included |
 
 The Docker-backed tests use
