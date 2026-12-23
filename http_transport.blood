@@ -8,7 +8,8 @@ namespace mcp
 pub struct mcp.HttpConfig {
     /// The MCP endpoint's path.
     pub path: str = "/mcp"
-    /// How many connections are served at once. Each open SSE stream holds one.
+    /// How many requests are served at once. Each open SSE stream holds one for its life; an
+    /// idle keep-alive connection holds none: it waits with the others, in one poller.
     pub workers: u64 = 16
     /// Host names the `Host` and `Origin` headers may carry (ports aside). Empty allows only
     /// `localhost`, `127.0.0.1` and `[::1]`, which protects a local server from DNS rebinding.
@@ -16,6 +17,11 @@ pub struct mcp.HttpConfig {
     pub allowed_hosts: Vec<str> = []
     /// How long an idle keep-alive connection stays open.
     pub idle_ms: u64 = 30_000
+    /// How long a request may take to arrive once its first bytes have.
+    pub request_ms: u64 = 10_000
+    /// The most connections open at once, idle ones included. Past it, new connections wait
+    /// to be accepted.
+    pub max_connections: u64 = 4_096
     /// The largest request body accepted.
     pub max_body: u64 = 4_194_304
     /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
@@ -28,7 +34,7 @@ pub fn mcp.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
 }
 
 /// Serves MCP over Streamable HTTP on `listener` until the enclosing task scope is cancelled,
-/// with `config.workers` connections at a time.
+/// with `config.workers` requests at a time.
 pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.os.Fd) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     provide { mcp.TokenVerifier.None, mcp.HttpRoutes.None } { mcp.serve_listener(server, config, .None, listener) }
 }
@@ -97,8 +103,204 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
     let raw = listener.borrow().raw_fd()
     // Webhook deliveries run on workers of their own beside the connections.
     let webhook_workers = mcp.Webhooks.workers()
-    let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
-        if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
+    let opened = try std.sys.Poll.open()
+    let .Ok(poll) = move opened else {
+        // No poller: each worker accepts and serves one connection at a time.
+        let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
+            if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
+        }
+        return
+    }
+    let made = try poll.waker(std.sys.Token { raw: WAKE_TOKEN })
+    let .Ok(waker) = move made else {
+        std.sys.Poll.close(mut poll) ?? ()
+        let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
+            if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
+        }
+        return
+    }
+    defer std.sys.Waker.release(move waker)
+    // The poller hands a connection with something to read to a worker (`ready`); the worker
+    // serves what's there and hands it back (`back`), waking the poller.
+    let ready: std.sync.Channel<Conn> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move ready)
+    let back: std.sync.Channel<Conn> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move back)
+    let shared = std.sync.Shared.new_mutex<std.sys.Poller>(poll)
+    defer std.sync.Shared.release_mutex(move shared)
+    let _ = std.tasks.run_workers(1 + config.workers + webhook_workers) { i =>
+        if i == 0 { mcp.conn_poller(config, raw, ready, back, shared) }
+        else if i <= config.workers { mcp.conn_worker(server, config, auth, ready, back, waker) }
+        else { mcp.deliver_webhooks() }
+    }
+}
+
+/// The poller's tokens: its waker, the listener, and each connection's descriptor past these.
+priv const WAKE_TOKEN: u64 = 0
+priv const LISTEN_TOKEN: u64 = 1
+priv const CONN_TOKEN_BASE: u64 = 16
+
+/// How long a worker with nothing else to do waits for a connection's next request before
+/// handing it back to the poller.
+priv const LINGER_MS: u64 = 2
+
+/// A connection between requests: its descriptor (owned), the bytes read past the last
+/// request, and since when it's been idle.
+priv struct Conn {
+    fd: i32
+    buf: Vec<u8>
+    idle_since: u64 = 0
+}
+
+priv fn mcp.close_fd(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+/// Holds the listener and every idle connection in one poller: accepts new connections, hands
+/// one with something to read to a worker, takes connections back from workers, and closes
+/// those idle past `config.idle_ms`. On cancellation it closes them all and closes `ready`.
+priv fn mcp.conn_poller(config: mcp.HttpConfig, listener: i32, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, shared: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let idle: Map<i32, Conn> = Map.new()
+    // Connections open, idle or with a worker.
+    let open: u64 = 0
+    let listening = false
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.tasks.scope_cancelled() { break }
+        // Accept while under the limit; past it, leave new connections in the backlog.
+        let want_listen = open < config.max_connections
+        if want_listen != listening {
+            let changed = std.sync.Shared.with_mutex(shared) { mut p =>
+                if want_listen { (try std.sys.Poll.register(mut p, listener, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))).is_ok() }
+                else { (try std.sys.Poll.deregister(mut p, listener)).is_ok() }
+            }
+            if changed { listening = want_listen }
+        }
+        let now = std.sys.Clock.now()
+        let idle_ns = config.idle_ms * 1_000_000
+        // Wake for the next idle deadline, and at least every 250 ms to see cancellation.
+        let wait_ns: u64 = 250_000_000
+        for fd in idle.keys_view() {
+            let since = (idle.get_view(fd) ?? continue).idle_since
+            let due = since + idle_ns
+            if due <= now { continue }
+            if due - now < wait_ns { wait_ns = due - now }
+        }
+        events.clear()
+        let _ = std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.wait(mut p, mut events, .Some(wait_ns)) ?? 0 }
+        // Connections back from workers: served again at once if a request is already here,
+        // else idle.
+        let returned: Vec<Conn> = []
+        let _ = back.drain(mut returned)
+        for c in returned {
+            if c.fd < 0 {
+                // A worker closed one.
+                if open > 0 { open -= 1 }
+                continue
+            }
+            let fd = c.fd
+            let registered = std.sync.Shared.with_mutex(shared) { mut p =>
+                (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() + CONN_TOKEN_BASE }, std.sys.Interest.of(.Readable))).is_ok()
+            }
+            if !registered {
+                mcp.close_fd(fd)
+                if open > 0 { open -= 1 }
+                continue
+            }
+            idle.insert(fd, Conn { fd, buf: c.buf.clone(), idle_since: std.sys.Clock.now() })
+        }
+        for ev in events {
+            if ev.token.raw == WAKE_TOKEN { continue }
+            if ev.token.raw == LISTEN_TOKEN {
+                // Every connection waiting, up to the limit.
+                while open < config.max_connections {
+                    let lfd = std.os.from_raw(listener)
+                    let r = try std.sys.Net.accept_nonblocking(lfd)
+                    let _ = std.os.into_raw(move lfd)
+                    let .Ok(conn) = move r else { break }
+                    std.sys.Net.set_nonblocking(conn, true) ?? ()
+                    let fd = std.os.into_raw(move conn)
+                    open += 1
+                    // A client usually sends its request with the connection: if it's here, a
+                    // worker gets the connection at once, without a turn through the poller.
+                    let first = std.bytes.Bytes.new()
+                    if mcp.read_now(fd, mut first) {
+                        let sent = ready.send(Conn { fd, buf: first.view_of().to_vec() })
+                        if sent is .Err(_) {
+                            mcp.close_fd(fd)
+                            open -= 1
+                        }
+                        continue
+                    }
+                    let registered = std.sync.Shared.with_mutex(shared) { mut p =>
+                        (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() + CONN_TOKEN_BASE }, std.sys.Interest.of(.Readable))).is_ok()
+                    }
+                    if !registered {
+                        mcp.close_fd(fd)
+                        open -= 1
+                        continue
+                    }
+                    idle.insert(fd, Conn { fd, buf: [], idle_since: std.sys.Clock.now() })
+                }
+                continue
+            }
+            if ev.token.raw < CONN_TOKEN_BASE { continue }
+            let fd = (ev.token.raw - CONN_TOKEN_BASE).to_i32()
+            let .Some(c) = idle.remove(fd) else { continue }
+            // Readable, closed or failed: a worker reads it and finds out which.
+            std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.deregister(mut p, fd) ?? () }
+            let sent = ready.send(c)
+            if sent is .Err(_) {
+                mcp.close_fd(fd)
+                if open > 0 { open -= 1 }
+            }
+        }
+        // Idle too long.
+        let now2 = std.sys.Clock.now()
+        let expired: Vec<i32> = []
+        for fd in idle.keys_view() {
+            let since = (idle.get_view(fd) ?? continue).idle_since
+            if now2 - since >= idle_ns { expired.push(fd) }
+        }
+        for fd in expired {
+            let _ = idle.remove(fd)
+            std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.deregister(mut p, fd) ?? () }
+            mcp.close_fd(fd)
+            if open > 0 { open -= 1 }
+        }
+    }
+    for fd in idle.keys_view() { mcp.close_fd(fd) }
+    ready.close()
+}
+
+/// Serves connections the poller hands over: the requests that are there, then hands the
+/// connection back, or closes it. Returns once `ready` is closed or the scope is cancelled.
+priv fn mcp.conn_worker(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, waker: std.sys.Waker) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = ready.recv_timeout(250_000_000)
+        let .Ok(c) = move r else {
+            if ready.is_closed() { return }
+            continue
+        }
+        let fd = c.fd
+        let buf = std.bytes.Bytes.new()
+        buf.push_bytes(c.buf.view_of())
+        // Serve each request already here; keep-alive with nothing more to read goes back.
+        let keep = loop {
+            let .Some(req) = mcp.read_request(config, fd, mut buf) else { break false }
+            if !mcp.respond(server, config, auth, fd, req) { break false }
+            // The next request may be here already, or about to be: when no other connection
+            // waits for a worker, wait a moment for it rather than hand the connection back.
+            if buf.is_empty() && !mcp.read_now(fd, mut buf) {
+                if ready.len() > 0 || !mcp.wait_readable(fd, LINGER_MS) || !mcp.read_now(fd, mut buf) { break true }
+            }
+        }
+        if keep {
+            let _ = back.send(Conn { fd, buf: buf.view_of().to_vec() })
+        } else {
+            mcp.close_fd(fd)
+            let _ = back.send(Conn { fd: -1, buf: [] })
+        }
+        waker.wake()
     }
 }
 
@@ -162,10 +364,19 @@ priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, auth: Option<
     }
 }
 
+/// Whatever `fd` has to read now, appended to `buf`, without waiting: whether there was any.
+/// A closed connection reads as nothing, which the next `read_request` finds out.
+priv fn mcp.read_now(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let r = try std.sys.Net.recv_upto(f, mut buf, 64 * 1024)
+    let _ = std.os.into_raw(move f)
+    r is .Ok(n) && n > 0
+}
+
 /// Reads one request from `fd` into `buf`, keeping any bytes past it. `None` when the peer
 /// closed, went idle, or sent a request this transport refuses (after answering it).
 priv fn mcp.read_request(config: mcp.HttpConfig, fd: i32, mut buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + config.idle_ms * 1_000_000
+    let deadline = std.sys.Clock.now() + (if config.request_ms < config.idle_ms { config.request_ms } else { config.idle_ms }) * 1_000_000
     let scan: u64 = 0
     let end = loop {
         if (try http.scan_head(buf.view_of(), mut scan)) is .Ok(e) { break e }

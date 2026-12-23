@@ -149,8 +149,10 @@ let listener = mcp.listen_local(3000)?
 mcp.serve_http(server, mcp.HttpConfig {}, listener)
 ```
 
-`serve_http` runs until its task scope is cancelled. It serves `config.workers` connections at
-a time (default 16), and each open SSE stream holds one. Notifications and client responses
+`serve_http` runs until its task scope is cancelled. It serves `config.workers` requests at a
+time (default 16), and each open SSE stream holds a worker. Idle keep-alive connections hold
+none: they wait together in one poller, up to `max_connections`, until a request arrives or
+`idle_ms` passes. Notifications and client responses
 get `202 Accepted`. Otherwise, on 2025-11-25:
 
 - A `tools/call`, `prompts/get` or `resources/read` gets an SSE stream. The stream starts with
@@ -175,9 +177,11 @@ On 2026-07-28:
 | `HttpConfig` field | Default | Meaning |
 |---|---|---|
 | `path` | `"/mcp"` | The MCP endpoint. |
-| `workers` | `16` | Connections served at once. |
+| `workers` | `16` | Requests served at once, open SSE streams included. |
 | `allowed_hosts` | `[]` | Hosts the `Host` and `Origin` headers may name. Empty allows only `localhost`, `127.0.0.1` and `[::1]`; `"*"` allows any, for a public server. |
 | `idle_ms` | `30000` | How long an idle keep-alive connection stays open. |
+| `request_ms` | `10000` | How long a request may take to arrive once it has begun. |
+| `max_connections` | `4096` | Connections open at once, idle ones included. Past it, new connections wait in the listen backlog. |
 | `max_body` | 4 MiB | The largest request body. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
 
@@ -690,9 +694,8 @@ write to standard output; log to standard error.
   holds its connection's worker until the handler returns. So does a standalone `GET` stream
   or a `subscriptions/listen` stream for as long as the client keeps it open, and a resumed
   stream until it ends. With the default
-  `workers: 16`, 16 slow tool calls or open `GET` streams stop the server from accepting new
-  connections, which then wait in the listen backlog. Raise `HttpConfig.workers` for servers
-  with long calls or many listening clients.
+  `workers: 16`, 16 slow tool calls or open `GET` streams leave other requests waiting for a
+  worker. Raise `HttpConfig.workers` for servers with long calls or many listening clients.
 - **Stream messages stay in memory.**
   - A request's stream keeps its messages until they're delivered. If the connection dropped
     (or the handler called `mcp.close_connection`), they wait for a client to resume with
@@ -764,7 +767,7 @@ blood check && blood lint
 | `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
-| `http_transport_tests.blood` | Status codes and headers over a real socket, and cancelling by closing the connection |
+| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, and `max_connections` |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
 | `readme_tests.blood` | The examples in this README |
