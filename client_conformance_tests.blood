@@ -1,0 +1,62 @@
+/// Grades this library's client with the official conformance kit's client mode. The kit runs on
+/// the host (`npx`) and starts the client binary `MCP_CONFORMANCE_CLIENT` names, built with
+/// `blood build mcp.conformance_client.main -o <path>`. Passes without running when that
+/// variable isn't set or `npx` isn't there.
+namespace mcp.client_conformance
+
+const KIT: str = "@modelcontextprotocol/conformance@0.2.0-alpha.12"
+
+/// The scenarios graded on each revision. Authorization isn't implemented, so its scenarios
+/// aren't run.
+priv fn legacy_scenarios() -> Vec<str> {
+    ["initialize", "tools_call", "elicitation-sep1034-client-defaults", "sse-retry", "json-schema-2020-12-preservation"]
+}
+
+priv fn modern_scenarios() -> Vec<str> {
+    [
+        "tools_call", "request-metadata", "sep-2322-client-request-state", "http-standard-headers",
+        "http-custom-headers", "http-invalid-tool-headers", "json-schema-ref-no-deref", "json-schema-2020-12-preservation",
+    ]
+}
+
+/// Runs scenario `scenario` at `version`. Answers whether every check passed, and the output.
+priv fn grade(client: str, scenario: str, version: str) -> (bool, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("npx")
+    cmd.args = ["-y", KIT, "client", "--command", client.clone(), "--scenario", scenario.clone(), "--spec-version", version.clone()]
+    cmd.timeout_ns = 180_000_000_000
+    let out = std.sys.Process.run_status(cmd)?
+    let text = "${out.stdout}${out.stderr}"
+    let ok = out.status is .Code { code: 0 } && text.contains(" 0 failed, 0 warnings") && !text.contains("TIMED OUT")
+    (ok, text)
+}
+
+priv fn npx_available() -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("npx")
+    cmd.args = ["--version"]
+    let r = try std.sys.Process.run_status(cmd)
+    r is .Ok(out) && out.status is .Code { code: 0 }
+}
+
+test "client conformance: the kit's client scenarios pass on both revisions" {
+    provide { std.sys.Host } {
+        let client = std.sys.Env.var("MCP_CONFORMANCE_CLIENT") ?? ""
+        if client.is_empty() || !npx_available() { return }
+        let failed: Vec<str> = []
+        for sc in legacy_scenarios() {
+            let (ok, text) = grade(client, sc, "2025-11-25")?
+            if !ok {
+                failed.push("2025-11-25 ${sc}")
+                let _ = dbg(text)
+            }
+        }
+        for sc in modern_scenarios() {
+            let (ok, text) = grade(client, sc, "2026-07-28")?
+            if !ok {
+                failed.push("2026-07-28 ${sc}")
+                let _ = dbg(text)
+            }
+        }
+        let failed = dbg(failed)
+        assert failed.is_empty()
+    }
+}

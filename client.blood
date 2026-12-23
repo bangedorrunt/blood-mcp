@@ -19,7 +19,7 @@ pub enum mcp.ClientError {
 }
 
 /// Answers the input a server asks for.
-pub service mcp.InputHandler {
+pub shareable service mcp.InputHandler {
     /// The result for request `method` (`elicitation/create`, `sampling/createMessage` or
     /// `roots/list`) with `params`.
     fn answer(method: str, params: std.json.Value) -> std.json.Value fails { mcp.RpcError };
@@ -69,7 +69,7 @@ pub struct mcp.Client {
 }
 
 /// Everything a client needs.
-pub bundle mcp.ClientIo = { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+pub bundle mcp.ClientIo = { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns, std.sys.Stdio, std.tasks.Tasks }
 
 /// Whether the client speaks the stateless revision with this server.
 pub fn mcp.Client.is_modern(c: mcp.Client) -> bool { c.version == mcp.MODERN_VERSION }
@@ -87,7 +87,19 @@ pub fn mcp.Client.connect(config: mcp.ClientConfig) -> mcp.Client needs { mcp.Cl
         header_tools: Map.new(),
     }
     if config.preferred == mcp.MODERN_VERSION {
-        let found = try c.discover()
+        let first = try c.discover()
+        // An UnsupportedProtocolVersionError lists what the server speaks: retry once when the
+        // stateless revision is among them.
+        let found = match move first {
+            .Err(mcp.ClientError.Rpc { code, message, data }) => {
+                if code == mcp.UNSUPPORTED_PROTOCOL_VERSION && data.contains("\"${mcp.MODERN_VERSION}\"") {
+                    try c.discover()
+                } else {
+                    Result<std.json.Value, mcp.ClientError>.Err(mcp.ClientError.Rpc { code, message, data })
+                }
+            },
+            other => other,
+        }
         match found {
             .Ok(result) => {
                 let versions = result.get_view("supportedVersions") ?? std.json.Value.Null
@@ -319,9 +331,95 @@ priv fn mcp.Client.request_legacy(mut c: mcp.Client, method: str, params: str) -
     c.next_id += 1
     let body = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params}}"
     let req = mcp.post_request(c, body, method, "", std.json.Value.Null)?
-    let (result, session) = mcp.exchange_legacy(c, req, id)?
+    // A server may send its requests for a call on the session's standalone stream instead of
+    // the call's own, so a client that answers input listens there while the call runs.
+    let listens = !c.session.is_empty() && c.config.capabilities != "{}" && streams_messages(method)
+    let (result, session) = if listens {
+        let url = c.config.url.clone()
+        let headers = mcp.standalone_headers(c)
+        let ready = std.sync.Atomic.new<u64>(0)
+        scope {
+            let listener = fork { mcp.listen_standalone(url, headers, ready) }
+            // Post the call only once the stream is open, so nothing the server sends is lost.
+            let waited: u64 = 0
+            while ready.load(.SeqCst) == 0 && waited < 2000 {
+                std.sys.Clock.sleep(std.time.millis(5))
+                waited += 5
+            }
+            let r = try mcp.exchange_legacy(c, req, id)
+            std.tasks.Task.cancel(move listener)
+            r?
+        }
+    } else {
+        mcp.exchange_legacy(c, req, id)?
+    }
     if method == "initialize" && !session.is_empty() { c.session = session }
     result
+}
+
+/// The headers of a standalone `GET`.
+priv fn mcp.standalone_headers(c: mcp.Client) -> Vec<(str, str)> {
+    let h: Vec<(str, str)> = [("Accept", "text/event-stream"), ("Mcp-Session-Id", c.session.clone()), ("MCP-Protocol-Version", c.version.clone())]
+    for x in c.config.headers { h.push(x.clone()) }
+    h
+}
+
+/// Reads the session's standalone SSE stream, answering the server's requests, until the task
+/// is cancelled or the server closes it. Cleartext only: this runs in its own task, and the
+/// TLS layer can't cross into one.
+priv fn mcp.listen_standalone(url: str, headers: Vec<(str, str)>, ready: std.sync.Atomic<u64>) needs { mcp.InputHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+    // `ready` is 1 once the stream is open, 2 when there is none.
+    if !url.starts_with("http://") {
+        ready.store(2, .SeqCst)
+        return
+    }
+    provide { http.TlsNone, http.DnsLookup } {
+        let req = http.ClientRequest.get(url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 60_000, total_ms: 0, idle_ms: 0 })
+        for (n, v) in headers {
+            req = (try req.clone().with_header(n, v)).ok() ?? req
+        }
+        let _ = try {
+            let s = http.HttpStream.open(req, mcp.stream_config()) catch {
+                e => {
+                    ready.store(2, .SeqCst)
+                    fail e
+                },
+            }
+            defer http.HttpStream.close(move s)
+            if !s.is_ok() {
+                ready.store(2, .SeqCst)
+                return
+            }
+            ready.store(1, .SeqCst)
+            let parser = http.SseParser.new()
+            while s.next_sse(mut parser)? is .Some(event) {
+                if mcp.is_server_request(event.data) { mcp.answer_on(url, headers, event.data) }
+            }
+        }
+    }
+}
+
+/// Answers a server request with a POST to `url`.
+priv fn mcp.answer_on(url: str, headers: Vec<(str, str)>, data: str) needs { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let v = std.json.Value.parse(data) ?? return
+    let id = (v.get_view("id") ?? std.json.Value.Null).encode()
+    let method = (v.get_view("method") ?? std.json.Value.Null).as_str() ?? ""
+    let params = v.get("params") ?? std.json.Value.Null
+    let answer = try mcp.InputHandler.answer(method, params)
+    let body = match answer {
+        .Ok(r) => mcp.result_response(id, r.encode()),
+        .Err(e) => mcp.error_response(id, e),
+    }
+    let req = http.ClientRequest.post(url).with_json_body(body)
+    for (n, v) in headers {
+        let value = if n == "Accept" { "application/json, text/event-stream" } else { v.clone() }
+        req = (try req.clone().with_header(n, value)).ok() ?? req
+    }
+    let _ = try {
+        let s = http.HttpStream.open(req, mcp.stream_config())?
+        defer http.HttpStream.close(move s)
+        let _ = s.read_all_bytes()?
+    }
 }
 
 /// Sends notification `method` with `params`.
@@ -342,7 +440,9 @@ priv fn mcp.request_meta_json(c: mcp.Client) -> str {
 priv fn mcp.base_request(c: mcp.Client, method: http.Method) -> http.ClientRequest {
     let t = c.config.timeout_ms
     let req = http.ClientRequest.new(method, c.config.url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: t, total_ms: 0, idle_ms: t })
-    let all: Vec<(str, str)> = c.config.headers.clone()
+    // Every exchange uses its own connection.
+    let all: Vec<(str, str)> = [("Connection", "close")]
+    for h in c.config.headers { all.push(h.clone()) }
     if !c.session.is_empty() { all.push(("Mcp-Session-Id", c.session.clone())) }
     if c.version != "" && c.version != "2025-03-26" { all.push(("MCP-Protocol-Version", c.version.clone())) }
     for (n, v) in all {
@@ -456,9 +556,8 @@ priv fn mcp.is_tchar(b: u8) -> bool {
         || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
 }
 
-priv fn mcp.warn(text: str) {
-    // Warnings go to standard error, which a stdio server's client may log.
-    let _ = dbg(text.clone())
+priv fn mcp.warn(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("mcp: ${text}")
 }
 
 /// One exchange: status, the `Mcp-Session-Id` header, and the body.

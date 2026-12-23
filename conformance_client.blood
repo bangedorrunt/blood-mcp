@@ -1,0 +1,108 @@
+/// The client the official MCP conformance kit grades in its client mode
+/// (`conformance client --command <this binary>`). The kit passes the server URL as the last
+/// argument and the scenario in `MCP_CONFORMANCE_SCENARIO`, `MCP_CONFORMANCE_PROTOCOL_VERSION`
+/// and `MCP_CONFORMANCE_CONTEXT` (JSON).
+///
+/// Build it with `blood build mcp.conformance_client.main -o mcp-conformance-client`.
+namespace mcp.conformance_client
+
+/// Answers like a user who accepts every form with its defaults (SEP-1034), a model that says
+/// hello, and a client without roots.
+pub layer mcp.conformance_client.Answers: mcp.InputHandler {
+    fn answer(method: str, params: std.json.Value) -> std.json.Value fails { mcp.RpcError } {
+        let text = match method {
+            "elicitation/create" => {
+                let props = (params.get_view("requestedSchema") ?? std.json.Value.Null).get("properties") ?? std.json.Value.Null
+                let fields: Vec<str> = []
+                if props is std.json.Value.Object { keys, values } {
+                    for i in 0..keys.len() {
+                        if values.get(i).get_view("default") is .Some(d) {
+                            fields.push("${std.json.encode(keys.get(i))}:${d.encode()}")
+                        }
+                    }
+                }
+                "{\"action\":\"accept\",\"content\":{${std.text.join(fields, ",")}}}"
+            },
+            "sampling/createMessage" => "{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"Hello from the conformance client\"},\"model\":\"conformance-model\",\"stopReason\":\"endTurn\"}",
+            "roots/list" => "{\"roots\":[]}",
+            _ => "{}",
+        }
+        std.json.Value.parse(text) ?? std.json.Value.Null
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.conformance_client.Answers, http.TlsNone, http.DnsLookup } {
+        let r = try mcp.conformance_client.run()
+        match r {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("conformance client: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
+
+priv fn mcp.conformance_client.env(name: str) -> str needs { std.sys.Env } {
+    std.sys.Env.var(name) ?? ""
+}
+
+priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.Stdio } fails { mcp.ClientError } {
+    let args = std.os.args()
+    let url = args.get_cloned(args.len() - 1) ?? fail mcp.ClientError.Protocol { detail: "usage: conformance-client <server-url>" }
+    let scenario = env("MCP_CONFORMANCE_SCENARIO")
+    let version = env("MCP_CONFORMANCE_PROTOCOL_VERSION")
+    let context = std.json.Value.parse(env("MCP_CONFORMANCE_CONTEXT")) ?? std.json.Value.Null
+    let preferred = if version == mcp.MODERN_VERSION { mcp.MODERN_VERSION } else { "2025-11-25" }
+    let c = mcp.Client.connect(mcp.ClientConfig {
+        url,
+        info: mcp.Implementation { name: "blood-mcp-conformance-client", version: "0.1.0" },
+        preferred,
+        capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{}}",
+    })?
+    defer c.close()
+    let tools = c.list_tools()?
+    let names = tools.map { t => t.name.clone() }
+    std.sys.Stdio.eprintln("tools: ${std.text.join(names, ", ")}")
+    let calls = context.get_view("toolCalls") ?? std.json.Value.Null
+    if calls.len() > 0 {
+        for i in 0..calls.len() {
+            let .Some(tc) = calls.at_view(i) else { continue }
+            let name = (tc.get_view("name") ?? std.json.Value.Null).as_str() ?? ""
+            let _ = c.call_tool(name, tc.get("arguments") ?? std.json.Value.Null)?
+        }
+        return
+    }
+    match scenario {
+        "tools_call" => {
+            let _ = c.call_tool("add_numbers", std.json.Value.parse("{\"a\":5,\"b\":3}") ?? std.json.Value.Null)?
+        },
+        "json-schema-2020-12-preservation" => {
+            for t in tools {
+                if t.name == "json_schema_2020_12_tool" {
+                    let _ = c.call_tool("json_schema_echo", std.json.Value.parse("{\"schema\":${t.input_schema}}") ?? std.json.Value.Null)?
+                }
+            }
+        },
+        // Listing the tools is the whole scenario.
+        "json-schema-ref-no-deref" => (),
+        "sep-2322-client-request-state" | "http-invalid-tool-headers" => {
+            for t in tools { let _ = c.call_tool(t.name, std.json.Value.Null)? }
+        },
+        "http-standard-headers" => {
+            if tools.get_cloned(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
+            let resources = c.list_resources() ?? []
+            if resources.get_cloned(0) is .Some(r) {
+                let _ = c.read_resource((r.get_view("uri") ?? std.json.Value.Null).as_str() ?? "")?
+            }
+            let prompts = c.list_prompts() ?? []
+            if prompts.get_cloned(0) is .Some(p) {
+                let _ = c.get_prompt((p.get_view("name") ?? std.json.Value.Null).as_str() ?? "", Map.new())?
+            }
+        },
+        _ => {
+            if tools.get_cloned(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
+        },
+    }
+}

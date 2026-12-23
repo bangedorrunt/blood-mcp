@@ -31,5 +31,9 @@ jobs:
       - run: blood pkg fetch
       - run: blood check
       - run: blood lint
-      # The live tests use the runner's Docker daemon.
+      # The client the conformance kit's client mode grades.
+      - run: blood build mcp.conformance_client.main -o "$RUNNER_TEMP/mcp-conformance-client"
+      # The Docker-backed tests use the runner's Docker daemon; the client conformance test uses npx.
       - run: blood test
+        env:
+          MCP_CONFORMANCE_CLIENT: ${{ runner.temp }}/mcp-conformance-client
