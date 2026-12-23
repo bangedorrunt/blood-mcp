@@ -145,11 +145,20 @@ test "readme: the greeter serves Streamable HTTP" {
     }
 }
 
+@derive(std.Json, Copy, mcp.ElicitSchema)
+priv struct Confirmation {
+    /// Whether to go ahead.
+    ok: bool
+}
+
 priv layer ConfirmTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
     fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "confirm", description: .Some("Asks before acting") }] }
     fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
-        let answer = mcp.elicit(ctx, "Go ahead?", "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")?
-        mcp.CallToolResult.text("action: ${answer.action}")
+        let answer = mcp.elicit(ctx, "Go ahead?", Confirmation.elicit_schema())?
+        match mcp.accepted<Confirmation>(answer)? {
+            .Some(c) => mcp.CallToolResult.text(if c.ok { "going ahead" } else { "stopped" }),
+            .None => mcp.CallToolResult.text("action: ${answer.action}"),
+        }
     }
 }
 
@@ -170,7 +179,8 @@ test "readme: on 2026-07-28 elicit becomes an InputRequiredResult and the retry 
         assert first.get("resultType")?.as_str() == .Some("input_required")
         assert first.get("inputRequests")?.get("elicitation")?.get("method")?.as_str() == .Some("elicitation/create")
         let retry = modern_call(greeter(), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm\",\"inputResponses\":{\"elicitation\":{\"action\":\"accept\",\"content\":{\"ok\":true}}},${MODERN_META}}}")?
-        assert retry.get("content")?.at(0)?.get("text")?.as_str() == .Some("action: accept")
+        assert retry.get("content")?.at(0)?.get("text")?.as_str() == .Some("going ahead")
+        assert first.get("inputRequests")?.get("elicitation")?.get("params")?.get("requestedSchema")?.encode() == Confirmation.elicit_schema()
     }
 }
 

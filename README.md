@@ -260,14 +260,29 @@ header over HTTP). Handlers don't need to know which one they're serving.
   stream and wait.
 
 ```blood
+@derive(std.Json, Copy, mcp.ElicitSchema)
+priv struct Confirmation {
+    /// Whether to go ahead.
+    ok: bool
+}
+
 priv layer ConfirmTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
     fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "confirm", description: .Some("Asks before acting") }] }
     fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
-        let answer = mcp.elicit(ctx, "Go ahead?", "{\"type\":\"object\",\"properties\":{\"ok\":{\"type\":\"boolean\"}}}")?
-        mcp.CallToolResult.text("action: ${answer.action}")
+        let answer = mcp.elicit(ctx, "Go ahead?", Confirmation.elicit_schema())?
+        match mcp.accepted<Confirmation>(answer)? {
+            .Some(c) => mcp.CallToolResult.text(if c.ok { "going ahead" } else { "stopped" }),
+            .None => mcp.CallToolResult.text("action: ${answer.action}"),
+        }
     }
 }
 ```
+
+`@derive(mcp.ElicitSchema)` writes `Confirmation.elicit_schema()` from the struct, and
+`mcp.accepted<Confirmation>` decodes an accepted answer into it (`None` when the user declined
+or cancelled). An elicitation asks only for a flat object, so the deriver refuses fields
+other than strings, booleans, numbers, field-less enums (one choice), `Vec`s of them (several
+choices), and `Option`s of these (optional).
 
 Because the handler runs again on each round, anything it did before asking happens again.
 `mcp.ask_all(ctx, requests, state)` asks for several inputs at once and sets the

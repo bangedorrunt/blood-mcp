@@ -57,6 +57,102 @@ priv fn mcp.internal.json_schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan
     std.meta.items(b, [f])
 }
 
+/// `@derive(mcp.ElicitSchema)` on a struct writes `fn {T}.elicit_schema() -> str`: the
+/// `requestedSchema` of an elicitation whose answer is the struct. Elicitation accepts flat
+/// objects only, so each public field must be a `str`, `bool`, integer, float, an enum
+/// without fields (a single choice) or a `Vec` of one (several choices), or an `Option` of
+/// these, which makes it optional. A field's doc comment is its `description`. Decode the
+/// answer with `mcp.accepted<T>`.
+@deriver(mcp.internal.derive_elicit_schema, outputs: ["fn {T}.elicit_schema"])
+pub trait mcp.ElicitSchema {}
+
+@budget(max_steps: 5000000)
+pub fn mcp.internal.derive_elicit_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        mcp.internal.elicit_schema_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn mcp.internal.elicit_schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "`@derive(mcp.ElicitSchema)` applies to a struct" }
+    }
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for f in fields {
+        if f.private { continue }
+        let optional = mcp.internal.is_option(s, f.ty)
+        let ty = if optional { mcp.internal.option_arg(s, f.ty) ?? f.ty } else { f.ty }
+        let base = mcp.internal.elicit_property(s, ty, f.name)?
+        let doc = f.doc.trim()
+        let prop = if doc.is_empty() { "{${base}}" } else { "{${base},\"description\":${std.json.encode(doc)}}" }
+        props.push("${std.json.encode(f.name)}:${prop}")
+        if f.default is .Required && !optional { required.push(std.json.encode(f.name)) }
+    }
+    let schema = mcp.internal.object_schema(props, required)
+    let b = std.meta.builder(s)
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let f = std.meta.Item.Fn {
+        name: "${info.name}.elicit_schema",
+        params: [],
+        return_type: str_ty,
+        needs: [],
+        overflow: .Default,
+        body: quote { $schema },
+    }
+    std.meta.items(b, [f])
+}
+
+/// The type an `Option<T>` holds.
+priv fn mcp.internal.option_arg(s: std.meta.Schema, t: std.meta.Ty) -> Option<std.meta.Ty> {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { args, .. } => args.get_cloned(0),
+        _ => .None,
+    }
+}
+
+/// One elicitation property's schema members (without braces), or a refusal for a type an
+/// elicitation can't ask for.
+priv fn mcp.internal.elicit_property(s: std.meta.Schema, t: std.meta.Ty, field: str) -> str fails { std.meta.Refused } {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Str => "\"type\":\"string\"",
+        std.meta.TyNode.Bool => "\"type\":\"boolean\"",
+        std.meta.TyNode.Scalar { kind } => match kind {
+            .U8 | .U16 | .U32 | .U64 => "\"type\":\"integer\",\"minimum\":0",
+            .I8 | .I16 | .I32 | .I64 => "\"type\":\"integer\"",
+            .F16 | .F32 | .F64 => "\"type\":\"number\"",
+            .Bool => "\"type\":\"boolean\"",
+        },
+        std.meta.TyNode.Named { def, args } => {
+            let d = std.meta.def_info(s, def)
+            if d.path == "std.Vec" && args.len() == 1 {
+                if mcp.internal.choices(s, args[0]) is .Some(names) {
+                    return "\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[${names}]}"
+                }
+            } else if mcp.internal.choices(s, t) is .Some(names) {
+                return "\"type\":\"string\",\"enum\":[${names}]"
+            }
+            fail std.meta.Refused { field: field.clone(), reason: "`${field}`: an elicitation asks only for strings, booleans, numbers and choices (enums without fields, or a `Vec` of one), not `${d.path}`" }
+        },
+        _ => fail std.meta.Refused { field: field.clone(), reason: "`${field}`: an elicitation can't ask for this type" },
+    }
+}
+
+/// The variant names of a field-less enum, as JSON strings joined with commas.
+priv fn mcp.internal.choices(s: std.meta.Schema, t: std.meta.Ty) -> Option<str> {
+    let std.meta.TyNode.Named { def, .. } = std.meta.ty_node(s, t) else { return .None }
+    let std.meta.DefShape.Enum { variants, .. } = std.meta.def_info(s, def).shape else { return .None }
+    let names: Vec<str> = []
+    for v in variants {
+        if !v.fields.is_empty() { return .None }
+        names.push(std.json.encode(v.name))
+    }
+    .Some(std.text.join(names, ","))
+}
+
 /// What a derived `list` body knows about one tool.
 pub struct mcp.internal.ToolSpec {
     pub name: str

@@ -164,3 +164,27 @@ priv struct LookupArgs {
 test "derive: JsonSchema writes a struct's schema" {
     assert LookupArgs.json_schema() == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"The city.\"},\"days\":{\"type\":[\"integer\",\"null\"],\"minimum\":0},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"city\"]}"
 }
+
+@derive(std.Json, Copy, Eq, std.Show)
+priv enum Size { Small, Large }
+
+/// An order, as the user confirms it.
+@derive(std.Json, mcp.ElicitSchema)
+priv struct OrderForm {
+    /// Who the order is for.
+    name: str
+    size: Size
+    extras: Vec<Size> = []
+    count: Option<u8>
+    gift: bool
+}
+
+test "derive: ElicitSchema writes a flat requestedSchema" {
+    assert OrderForm.elicit_schema() == "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Who the order is for.\"},\"size\":{\"type\":\"string\",\"enum\":[\"Small\",\"Large\"]},\"extras\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"Small\",\"Large\"]}},\"count\":{\"type\":\"integer\",\"minimum\":0},\"gift\":{\"type\":\"boolean\"}},\"required\":[\"name\",\"size\",\"gift\"]}"
+    let answer = std.json.Value.parse("{\"name\":\"Ada\",\"size\":\"Large\",\"gift\":true}")?
+    let form = mcp.accepted<OrderForm>(mcp.Elicited { action: "accept", content: answer })? ?? return assert false
+    assert form.size == .Large
+    assert form.count.is_none()
+    assert mcp.accepted<OrderForm>(mcp.Elicited { action: "decline", content: std.json.Value.Null })?.is_none()
+    assert (try mcp.accepted<OrderForm>(mcp.Elicited { action: "accept", content: std.json.Value.parse("{\"name\":1}")? })).is_err()
+}

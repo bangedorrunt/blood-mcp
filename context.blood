@@ -100,6 +100,17 @@ pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs
     mcp.elicited(answer)
 }
 
+/// The content of an accepted elicitation, decoded as `T` (whose `T.elicit_schema()` asked
+/// for it), or `None` when the user declined or cancelled. Fails `INVALID_PARAMS` when the
+/// content doesn't decode as `T`.
+pub fn mcp.accepted<T: std.Json>(e: mcp.Elicited) -> Option<T> fails { mcp.RpcError } {
+    if e.action != "accept" { return .None }
+    let decoded = std.json.decode<T>(e.content.encode()) catch {
+        b => fail mcp.RpcError.invalid_params("the elicitation's answer doesn't fit its schema: ${b.format()}"),
+    }
+    .Some(decoded)
+}
+
 /// Whether the client cancelled the request. A long handler can check it and stop early; the
 /// server sends no response for a cancelled request either way.
 ///
