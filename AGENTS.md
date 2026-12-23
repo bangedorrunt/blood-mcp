@@ -2,12 +2,10 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
-## Local workspace
+## Dependencies
 
-This package builds inside the parent workspace `~/projects/workspace.blood`, which lists
-`blood-mcp` and `blood-testcontainers` and holds the `http` grants. `package.blood` reaches
-testcontainers by `.Path { path: "../blood-testcontainers" }`, so a standalone clone won't
-resolve until that dependency moves to Git.
+blood-testcontainers comes from GitHub (`.Git`, branch `main`, pinned by `package.lock`). After
+a change there is pushed, run `blood pkg update testcontainers` here.
 
 ## Spec compliance
 
