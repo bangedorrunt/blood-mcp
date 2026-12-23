@@ -106,17 +106,13 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
     let opened = try std.sys.Poll.open()
     let .Ok(poll) = move opened else {
         // No poller: each worker accepts and serves one connection at a time.
-        let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
-            if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
-        }
+        mcp.serve_without_poller(server, config, auth, raw, webhook_workers)
         return
     }
     let made = try poll.waker(std.sys.Token { raw: WAKE_TOKEN })
     let .Ok(waker) = move made else {
         std.sys.Poll.close(mut poll) ?? ()
-        let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
-            if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
-        }
+        mcp.serve_without_poller(server, config, auth, raw, webhook_workers)
         return
     }
     defer std.sys.Waker.release(move waker)
@@ -128,10 +124,70 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
     defer std.sync.Channel.release(move back)
     let shared = std.sync.Shared.new_mutex<std.sys.Poller>(poll)
     defer std.sync.Shared.release_mutex(move shared)
-    let _ = std.tasks.run_workers(1 + config.workers + webhook_workers) { i =>
-        if i == 0 { mcp.conn_poller(config, raw, ready, back, shared) }
-        else if i <= config.workers { mcp.conn_worker(server, config, auth, ready, back, waker) }
-        else { mcp.deliver_webhooks() }
+    // Each role runs in a task group of its own: one `run_workers` call runs at most
+    // `RUN_GROUP` tasks at once, so a single group of all of them would leave some waiting.
+    scope {
+        let poller = fork { mcp.conn_poller(config, raw, ready, back, shared) }
+        let hooks = fork { mcp.webhook_workers(webhook_workers) }
+        mcp.conn_workers(server, config, auth, ready, back, waker, config.workers)
+        std.tasks.Task.join_ok(move poller)
+        std.tasks.Task.join_ok(move hooks)
+    }
+}
+
+/// The most tasks one `std.tasks.run_workers` call runs at once.
+priv const RUN_GROUP: u64 = 64
+
+/// `n` workers serving the poller's connections, in groups of at most `RUN_GROUP`, each group a
+/// task of its own so that all of them run at once.
+priv fn mcp.conn_workers(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, waker: std.sys.Waker, n: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if n == 0 { return }
+    if n <= RUN_GROUP {
+        let _ = std.tasks.run_workers(n) { _ => mcp.conn_worker(server, config, auth, ready, back, waker) }
+        return
+    }
+    scope {
+        let rest = fork { mcp.conn_workers(server, config, auth, ready, back, waker, n - RUN_GROUP) }
+        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.conn_worker(server, config, auth, ready, back, waker) }
+        std.tasks.Task.join_ok(move rest)
+    }
+}
+
+/// Serving with no poller: `config.workers` workers that each accept and serve one connection
+/// at a time, beside the webhook workers.
+priv fn mcp.serve_without_poller(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, webhook_workers: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    scope {
+        let hooks = fork { mcp.webhook_workers(webhook_workers) }
+        mcp.accept_workers(server, config, auth, listener, config.workers)
+        std.tasks.Task.join_ok(move hooks)
+    }
+}
+
+/// `n` accepting workers, in groups of at most `RUN_GROUP`.
+priv fn mcp.accept_workers(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, n: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    if n == 0 { return }
+    if n <= RUN_GROUP {
+        let _ = std.tasks.run_workers(n) { _ => mcp.accept_loop(server, config, auth, listener) }
+        return
+    }
+    scope {
+        let rest = fork { mcp.accept_workers(server, config, auth, listener, n - RUN_GROUP) }
+        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.accept_loop(server, config, auth, listener) }
+        std.tasks.Task.join_ok(move rest)
+    }
+}
+
+/// `n` webhook delivery workers, in groups of at most `RUN_GROUP`.
+priv fn mcp.webhook_workers(n: u64) needs { mcp.Webhooks, std.sys.Clock, std.tasks.Tasks } {
+    if n == 0 { return }
+    if n <= RUN_GROUP {
+        let _ = std.tasks.run_workers(n) { _ => mcp.deliver_webhooks() }
+        return
+    }
+    scope {
+        let rest = fork { mcp.webhook_workers(n - RUN_GROUP) }
+        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.deliver_webhooks() }
+        std.tasks.Task.join_ok(move rest)
     }
 }
 

@@ -338,3 +338,38 @@ test "http: past max_connections a new connection waits for one to close" {
         assert after == 200
     }
 }
+
+test "http: more than 64 workers all run: 90 open streams leave a request a worker" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (opened, answer, ms) = scope {
+            let server = fork { mcp.serve_http_with(mcp.conformance.server(), mcp.HttpConfig { path: "/mcp", workers: 100 }, .None, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let session = session_of(post(port, ACCEPT_BOTH, INIT))
+            // Ninety standalone streams, each holding a worker while it's open.
+            let streams: Vec<i32> = []
+            let opened: u64 = 0
+            for _ in 0..90 {
+                let fd = open_raw(port)
+                if fd < 0 { continue }
+                let f = std.os.from_raw(fd)
+                let sent = try std.sys.Net.send(f, std.bytes.of_str("GET /mcp HTTP/1.1\r\nHost: localhost:${port}\r\nAccept: text/event-stream\r\nMcp-Session-Id: ${session}\r\n\r\n").view_of())
+                let head = std.bytes.Bytes.new()
+                let got = try std.sys.Net.recv_upto(f, mut head, 4096)
+                let _ = std.os.into_raw(move f)
+                if sent.is_ok() && got.is_ok() && std.text.from_utf8_lossy(head.view_of()).starts_with("HTTP/1.1 200") { opened += 1 }
+                streams.push(fd)
+            }
+            let started = std.sys.Clock.now()
+            let ping = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+            let ms = (std.sys.Clock.now() - started) / 1_000_000
+            for fd in streams { close_raw(fd) }
+            (opened, ping.status, ms)
+        }
+        assert opened == 90
+        assert answer == 200
+        assert ms < 2_000
+    }
+}
