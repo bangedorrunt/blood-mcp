@@ -1,6 +1,6 @@
 /// Grades this library's client with the official conformance kit's client mode. The kit runs on
 /// the host (`npx`) and starts the client binary `MCP_CONFORMANCE_CLIENT` names, built with
-/// `blood build mcp.conformance_client.main -o <path>`. Passes without running when that
+/// `blood build conformance.client.main -o <path>`. Passes without running when that
 /// variable isn't set or `npx` isn't there.
 namespace mcp.client_conformance
 

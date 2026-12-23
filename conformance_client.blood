@@ -3,7 +3,7 @@
 /// argument and the scenario in `MCP_CONFORMANCE_SCENARIO`, `MCP_CONFORMANCE_PROTOCOL_VERSION`
 /// and `MCP_CONFORMANCE_CONTEXT` (JSON).
 ///
-/// Build it with `blood build mcp.conformance_client.main -o mcp-conformance-client`.
+/// Build it with `blood build conformance.client.main -o mcp-conformance-client`.
 namespace mcp.conformance_client
 
 /// Answers like a user who accepts every form with its defaults (SEP-1034), a model that says
@@ -31,24 +31,13 @@ pub layer mcp.conformance_client.Answers: mcp.InputHandler {
     }
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns } {
-    provide { std.tasks.Tasks = std.tasks.PoolTasks, mcp.conformance_client.Answers, http.TlsNone, http.DnsLookup } {
-        let r = try mcp.conformance_client.run()
-        match r {
-            .Ok(_) => 0,
-            .Err(e) => {
-                std.sys.Stdio.eprintln("conformance client: ${std.text.show(e)}")
-                1
-            },
-        }
-    }
-}
 
 priv fn mcp.conformance_client.env(name: str) -> str needs { std.sys.Env } {
     std.sys.Env.var(name) ?? ""
 }
 
-priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.Stdio } fails { mcp.ClientError } {
+/// Runs the scenario `MCP_CONFORMANCE_SCENARIO` against the server URL given last.
+pub fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.Stdio } fails { mcp.ClientError } {
     let args = std.os.args()
     let url = args.get_cloned(args.len() - 1) ?? fail mcp.ClientError.Protocol { detail: "usage: conformance-client <server-url>" }
     let scenario = env("MCP_CONFORMANCE_SCENARIO")

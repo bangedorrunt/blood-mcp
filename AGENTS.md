@@ -2,6 +2,8 @@ This is a Blood package (`package.blood` + `.blood` files).
 Run `blood guide` for syntax/laws, `blood guide std` for typed stdlib signatures, and `blood guide list` for all topics.
 Run `blood check` and `blood test` after edits (both auto-sync disk).
 
+The repository is a workspace: the `mcp` package at the root, and `conformance/`, the conformance server and client programs. They're a package of their own because only a project's own root may wire `std.tasks.PoolTasks`, and `mcp` is fetched by other projects. Grants live in `workspace.blood`.
+
 ## Dependencies
 
 blood-testcontainers comes from GitHub (`.Git`, branch `main`, pinned by `package.lock`). After
@@ -22,8 +24,8 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 - The conformance kit has no Events scenarios: Events are validated by `events_*tests.blood`, `webhook_tests.blood`, `client_events_tests.blood`, and the other SDKs' Events clients in `events_interop_tests.blood` and `ts_sdk_tests.blood`. The interop probes in `fixtures/events-interop` are zio-http-mcp's.
 - The conformance kit versions are `KIT_VERSION` (2025-11-25) and `MODERN_KIT_VERSION` (2026-07-28, extensions) in `conformance_tests.blood`; each image is `blood-mcp-conformance:<version>`, built on first use. Fixture names are fixed by the kit: read a scenario's source in the kit before changing one.
 - Extension scenarios (`tasks-*`, `sep-2640-*`) run only with `--force`; the tests name each one.
-- `client_conformance_tests.blood` runs the kit's client scenarios with `npx` when `MCP_CONFORMANCE_CLIENT` names a client built with `blood build mcp.conformance_client.main`.
-- `blood build mcp.conformance.main -o /tmp/mcp-cs` builds the fixtures as a server on `$PORT`, for running single kit scenarios by hand.
+- `client_conformance_tests.blood` runs the kit's client scenarios with `npx` when `MCP_CONFORMANCE_CLIENT` names a client built with `blood build conformance.client.main`.
+- `blood build conformance.server.main -o /tmp/mcp-cs` builds the fixtures as a server on `$PORT`, for running single kit scenarios by hand.
 - `blood check` and `blood lint` must stay clean for this package before a commit. `blood-lint.json` allows
   `unwired_export`: the conformance mains make lint treat this library as a binary, and its public API is
   the product.

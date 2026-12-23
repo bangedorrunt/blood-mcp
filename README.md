@@ -239,7 +239,7 @@ priv layer Docs: mcp.Resources {
 `mcp.Prompts` has `list` and `get(ctx, name, args)`, which returns `mcp.GetPromptResult`.
 `mcp.Completions` has `complete(req)`, which returns `mcp.Completion`. The conformance fixtures
 in `conformance_fixtures.blood` implement all four services, the Tasks tools and two
-skills. `blood build mcp.conformance.main` builds them into a server on `$PORT`.
+skills. `blood build conformance.server.main` builds them into a server on `$PORT`.
 
 ## 2026-07-28
 
@@ -782,6 +782,6 @@ The client scenarios need the client binary. Build it and name it in `MCP_CONFOR
 without that variable (or without `npx`), the test returns early and passes:
 
 ```sh
-blood build mcp.conformance_client.main -o /tmp/mcp-conformance-client
+blood build conformance.client.main -o /tmp/mcp-conformance-client
 MCP_CONFORMANCE_CLIENT=/tmp/mcp-conformance-client blood test client_conformance_tests.blood
 ```

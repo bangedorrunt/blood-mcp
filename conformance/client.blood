@@ -1,0 +1,15 @@
+/// The conformance client program the kit's client scenarios run.
+namespace conformance.client
+
+pub fn conformance.client.main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, mcp.conformance_client.Answers, http.TlsNone, http.DnsLookup } {
+        let r = try mcp.conformance_client.run()
+        match r {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("conformance client: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}

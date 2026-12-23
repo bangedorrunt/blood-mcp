@@ -1,0 +1,7 @@
+/// The conformance server and client programs. They're a package of their own because only a
+/// project's own root may wire `std.tasks.PoolTasks`, and `mcp` is fetched by others.
+Package {
+    name: "conformance"
+    version: "0.1.0"
+    deps: [Dep { name: "mcp", source: .Path { path: ".." }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }]
+}

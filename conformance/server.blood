@@ -1,0 +1,24 @@
+/// The conformance fixtures as a server, for running the kit's scenarios by hand.
+namespace conformance.server
+
+/// Serves the fixtures on `127.0.0.1:$PORT` (default 3000) until killed, so the conformance kit
+/// can be pointed at them directly: `npx @modelcontextprotocol/conformance server --url
+/// http://localhost:3000/mcp ...`. Build with `blood build conformance.server.main`.
+pub fn conformance.server.main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
+        let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000
+        let r = try {
+            let listener = mcp.listen_local(port.to_u16())?
+            defer std.sys.Net.close_quiet(move listener)
+            std.sys.Stdio.eprintln("serving the conformance fixtures on http://localhost:${port}/mcp")
+            mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 32 }, listener)
+        }
+        match r {
+            .Ok(_) => 0,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("conformance server: ${std.text.show(e)}")
+                1
+            },
+        }
+    }
+}
