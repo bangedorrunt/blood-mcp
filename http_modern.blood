@@ -2,61 +2,63 @@
 /// and `subscriptions/listen` streams.
 namespace mcp
 
-const SSE_HEAD: str = "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n"
-
-/// Answers a 2026-07-28 POST. Answers whether the connection may serve another request.
-priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, msg: mcp.Incoming, principal: str) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Answers a 2026-07-28 POST.
+priv fn mcp.respond_modern(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, msg: mcp.Incoming, principal: str) -> http.Outcome needs { mcp.Features } {
+    let server = w.server
     if msg.kind is .Response {
-        write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a 2026-07-28 client sends no responses" }, "")
-        return req.keep_alive
+        return respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a 2026-07-28 client sends no responses" }, "")
     }
     if msg.kind is .Notification {
         // On 2026-07-28 HTTP a client cancels by closing the connection, and with no session
         // a `notifications/cancelled` can't say whose request it means, so it's ignored.
-        write_response(fd, 202, "", "", "")
-        return req.keep_alive
+        return respond_with(202, "", "", "")
     }
     let checked = try mcp.check_modern(req, msg, server.events_compatibility is .KnownClients)
     let meta = match checked {
         .Ok(m) => mcp.RequestMeta { version: m.version.clone(), capabilities: m.capabilities.clone(), log_level: m.log_level.clone(), client_name: m.client_name.clone(), user_agent: header_of(req, "user-agent") ?? "" },
-        .Err(e) => {
-            write_response(fd, if e.code == mcp.METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcp.error_response(msg.id, e), "")
-            return req.keep_alive
-        },
+        .Err(e) => return respond_with(if e.code == mcp.METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcp.error_response(msg.id, e), ""),
     }
     if msg.method == "subscriptions/listen" {
         let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
         let caps = std.json.Value.parse(meta.capabilities) ?? std.json.Value.Null
         let declared = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.TASKS_EXTENSION).is_some()
         if asked.get_view("taskIds").is_some() && !declared {
-            write_response(fd, 400, "application/json", mcp.error_response(msg.id, mcp.tasks_required()), "")
-            return req.keep_alive
+            return respond_with(400, "application/json", mcp.error_response(msg.id, mcp.tasks_required()), "")
         }
-        mcp.listen(server, fd, msg)
-        return false
+        return listen(server, w.conn, table, msg)
     }
     if msg.method == "events/stream" {
-        mcp.stream_events(server, fd, msg, principal)
-        return false
+        return stream_events(server, w.conn, jobs, table, msg, principal)
     }
     if streams_messages(msg.method) && (!mcp.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
-        write_head(fd, 200, SSE_HEAD)
-        let stream = mcp.Sessions.open_stream("", .Events(fd))
+        let stream = mcp.Sessions.open_stream("", .Events)
         if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
-        let reply = mcp.handle_modern(server, stream, msg, meta)
-        if reply.status != 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
-        mcp.Sessions.drop_stream(stream)
-        return false
+        track(table, w.conn, stream, .Modern)
+        let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: true })
+        return respond_stream(stream)
     }
-    // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`.
-    let stream = mcp.Sessions.open_stream("", .Reply(fd))
+    // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`, so
+    // a call that may become a task runs on a runner, and this worker waits for its answer.
+    let stream = mcp.Sessions.open_stream("", .Reply)
     if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
+    track(table, w.conn, stream, .Waiting)
+    if msg.method == "tools/call" && (server.tasks || !server.deferred_task_tools.is_empty()) {
+        let _ = jobs.send(Job.Modern { server: server.clone(), stream, msg: msg.clone(), meta, streaming: false })
+        let answer = loop {
+            if mcp.Sessions.answer(stream) is .Some(a) { break Option<mcp.Answer>.Some(a) }
+            // Closing the connection cancels the request: the handler sees it, and stops.
+            if mcp.Sessions.peer_gone(stream) || std.tasks.scope_cancelled() { break Option<mcp.Answer>.None }
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        untrack(table, w.conn)
+        mcp.Sessions.let_go(stream)
+        let .Some(a) = answer else { return http.Outcome.Abort }
+        return respond_with(a.status, "application/json", a.body, "")
+    }
     let reply = mcp.handle_modern(server, stream, msg, meta)
+    untrack(table, w.conn)
     mcp.Sessions.drop_stream(stream)
-    // The early answer closed the connection.
-    if reply.status == 0 { return false }
-    write_response(fd, reply.status, "application/json", reply.body, "")
-    req.keep_alive
+    respond_with(reply.status, "application/json", reply.body, "")
 }
 
 /// Checks a 2026-07-28 request's `_meta`, its version, and its headers against its body.
@@ -167,26 +169,18 @@ priv fn mcp.check_param_headers(req: HttpRequest, tool: str, args: std.json.Valu
     }
 }
 
-/// Serves a `subscriptions/listen` stream until the client goes away.
-priv fn mcp.listen(server: mcp.Server, fd: i32, msg: mcp.Incoming) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Opens a `subscriptions/listen` stream, open until the client goes away.
+priv fn mcp.listen(server: mcp.Server, conn: u64, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcp.Incoming) -> http.Outcome needs { mcp.Features } {
     let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
     let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
     let filter = mcp.agreed_filter(server, asked, caps)
-    write_head(fd, 200, SSE_HEAD)
-    let stream = mcp.Sessions.open_stream("", .Events(fd))
+    let stream = mcp.Sessions.open_stream("", .Events)
     let ack = "{\"notifications\":${mcp.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
     let _ = mcp.Sessions.emit(stream, mcp.notification("notifications/subscriptions/acknowledged", ack))
     mcp.Sessions.add_listener(stream, msg.id, filter)
-    let last_ping = std.sys.Clock.now()
-    loop {
-        if std.tasks.scope_cancelled() || peer_closed(fd) { break }
-        if std.sys.Clock.now() - last_ping > 15_000_000_000 {
-            if !write_raw(fd, ":\r\n\r\n") { break }
-            last_ping = std.sys.Clock.now()
-        }
-        let _ = wait_readable(fd, 250)
-    }
-    mcp.Sessions.drop_stream(stream)
+    mcp.Sessions.set_ping(stream, ":\r\n\r\n", 15_000)
+    track(table, conn, stream, .Listen)
+    respond_stream(stream)
 }
 
 /// The part of the requested filter this server honors.
@@ -242,25 +236,20 @@ pub fn mcp.names_event(method: str) -> bool {
     method == "events/poll" || method == "events/stream" || method == "events/subscribe" || method == "events/unsubscribe"
 }
 
-/// Serves an `events/stream` push subscription on `fd` until the client goes away or the
-/// subscription ends. An invalid subscription is answered at once with its JSON-RPC error.
-priv fn mcp.stream_events(server: mcp.Server, fd: i32, msg: mcp.Incoming, principal: str) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+/// Opens an `events/stream` push subscription, which a runner follows until the client goes
+/// away or the subscription ends. An invalid subscription is answered at once with its JSON-RPC
+/// error.
+priv fn mcp.stream_events(server: mcp.Server, conn: u64, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, msg: mcp.Incoming, principal: str) -> http.Outcome needs { mcp.Features } {
     if mcp.Events.list().is_empty() {
-        write_response(fd, 404, "application/json", mcp.error_response(msg.id, mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: events/stream" }), "")
-        return
+        return respond_with(404, "application/json", mcp.error_response(msg.id, mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: events/stream" }), "")
     }
     let opened = try mcp.open_push(msg.params, principal, server.event_heartbeat_ms)
     let start = match opened {
         .Ok(s) => s,
-        .Err(e) => {
-            write_response(fd, mcp.status_for(e.code), "application/json", mcp.error_response(msg.id, e), "")
-            return
-        },
+        .Err(e) => return respond_with(mcp.status_for(e.code), "application/json", mcp.error_response(msg.id, e), ""),
     }
-    write_head(fd, 200, SSE_HEAD)
-    let last = mcp.push_events(start, msg.id, principal, { text => write_raw(fd, "data: ${text}\n\n") }, { =>
-        let _ = wait_readable(fd, 100)
-        peer_closed(fd)
-    })
-    if !last.is_empty() { let _ = write_raw(fd, "data: ${last}\n\n") }
+    let stream = mcp.Sessions.open_stream("", .Events)
+    track(table, conn, stream, .Modern)
+    let _ = jobs.send(Job.Push { start, id: msg.id.clone(), principal: principal.clone(), stream })
+    respond_stream(stream)
 }

@@ -442,54 +442,110 @@ pub fn mcp.open_push(params: std.json.Value, principal: str, heartbeat_ms: u64) 
     }
 }
 
+/// Where a followed push subscription is: what `mcp.push_step` advances.
+pub struct mcp.PushState {
+    pub name: str
+    pub arguments: std.json.Value
+    pub principal: str
+    /// The request id its notifications are tagged with.
+    pub id: str
+    pub check_ms: u64
+    pub heartbeat_ms: u64
+    pub position: Option<str>
+    pub has_more: bool
+    /// When (`std.sys.Clock.now()`, ns) the next check is due.
+    pub next_check: u64
+    /// When the last notification went out.
+    pub last_sent: u64
+}
+
+/// What one `mcp.push_step` sends, and whether the subscription is over.
+pub struct mcp.PushStep {
+    /// The notifications to send, in order.
+    pub texts: Vec<str>
+    /// The final response, when the server ended the subscription.
+    pub last: Option<str>
+}
+
+/// Starts following push subscription `start`: answers its state and the first notifications
+/// (tagged with `id`) to send.
+pub fn mcp.push_begin(start: mcp.PushStart, id: str, principal: str) -> (mcp.PushState, Vec<str>) needs { std.sys.Clock } {
+    let first = start.first
+    let texts: Vec<str> = [mcp.active_notification(first.start, first.truncated, start.heartbeat_ms, id)]
+    for o in first.events { texts.push(mcp.event_occurred_notification(o, id)) }
+    let now = std.sys.Clock.now()
+    let state = mcp.PushState {
+        name: start.sub.name.clone(),
+        arguments: start.sub.arguments.clone(),
+        principal: principal.clone(),
+        id: id.clone(),
+        check_ms: start.event.check_ms,
+        heartbeat_ms: start.heartbeat_ms,
+        position: first.end.clone(),
+        has_more: first.has_more,
+        next_check: if first.has_more { now } else { now + start.event.check_ms * 1_000_000 },
+        last_sent: now,
+    }
+    (state, texts)
+}
+
+/// When (`std.sys.Clock.now()`, ns) `state` next has something to do: a check or a heartbeat.
+pub fn mcp.push_due(state: mcp.PushState) -> u64 {
+    std.num.min(state.next_check, state.last_sent + state.heartbeat_ms * 1_000_000)
+}
+
+/// Advances `state` at `now`: checks for events when a check is due, else sends a heartbeat
+/// when one is. Answers nothing to send before `mcp.push_due`.
+pub fn mcp.push_step(mut state: mcp.PushState, now: u64) -> mcp.PushStep needs { mcp.Events, std.sys.Clock, std.sys.Random } {
+    let texts: Vec<str> = []
+    if now >= state.next_check {
+        let req = mcp.EventRequest { name: state.name.clone(), arguments: state.arguments.clone(), cursor: state.position.clone(), principal: state.principal.clone() }
+        let got = try mcp.read_events(req)
+        match got {
+            .Ok(r) => {
+                if r.truncated { texts.push(mcp.active_notification(r.start, true, state.heartbeat_ms, state.id)) }
+                for o in r.events { texts.push(mcp.event_occurred_notification(o, state.id)) }
+                if !r.events.is_empty() || r.truncated { state.last_sent = std.sys.Clock.now() }
+                state.position = r.end.clone()
+                state.has_more = r.has_more
+            },
+            .Err(e) => {
+                let recoverable = e.recoverable()
+                texts.push(mcp.event_error_notification(e.rpc(), !recoverable, state.id))
+                if !recoverable { return mcp.PushStep { texts, last: .Some(mcp.result_response(state.id, mcp.stream_events_result(state.id))) } }
+                state.last_sent = std.sys.Clock.now()
+                state.has_more = false
+            },
+        }
+        let after = std.sys.Clock.now()
+        state.next_check = if state.has_more { after } else { after + state.check_ms * 1_000_000 }
+        return mcp.PushStep { texts, last: .None }
+    }
+    if now - state.last_sent >= state.heartbeat_ms * 1_000_000 {
+        texts.push(mcp.heartbeat_notification(state.position, state.id))
+        state.last_sent = now
+    }
+    mcp.PushStep { texts, last: .None }
+}
+
 /// Follows push subscription `start`, sending each notification (tagged with `id`) with
 /// `send`, which answers whether it went out. Between checks it calls `idle`, which waits a
 /// moment (about 100 ms) and answers whether the client went away. Ends when the client goes
 /// away, a send fails or the check function ends the subscription. Answers the final response
 /// when the server ended it, or `""` when the client did.
 pub fn mcp.push_events(start: mcp.PushStart, id: str, principal: str, send: str -> bool, idle: () -> bool) -> str needs { mcp.Events, std.sys.Clock, std.sys.Random } {
-    let first = start.first
-    if !send(mcp.active_notification(first.start, first.truncated, start.heartbeat_ms, id)) { return "" }
-    for o in first.events {
-        if !send(mcp.event_occurred_notification(o, id)) { return "" }
+    let (state, first) = mcp.push_begin(start, id, principal)
+    for t in first {
+        if !send(t) { return "" }
     }
-    let position = first.end.clone()
-    let has_more = first.has_more
-    let next_check = if has_more { std.sys.Clock.now() } else { std.sys.Clock.now() + start.event.check_ms * 1_000_000 }
-    let last_sent = std.sys.Clock.now()
     loop {
         if std.tasks.scope_cancelled() { return "" }
-        let now = std.sys.Clock.now()
-        if now >= next_check {
-            let req = mcp.EventRequest { name: start.sub.name.clone(), arguments: start.sub.arguments.clone(), cursor: position.clone(), principal: principal.clone() }
-            let got = try mcp.read_events(req)
-            match got {
-                .Ok(r) => {
-                    if r.truncated {
-                        if !send(mcp.active_notification(r.start, true, start.heartbeat_ms, id)) { return "" }
-                    }
-                    for o in r.events {
-                        if !send(mcp.event_occurred_notification(o, id)) { return "" }
-                    }
-                    if !r.events.is_empty() || r.truncated { last_sent = std.sys.Clock.now() }
-                    position = r.end.clone()
-                    has_more = r.has_more
-                },
-                .Err(e) => {
-                    let recoverable = e.recoverable()
-                    if !send(mcp.event_error_notification(e.rpc(), !recoverable, id)) { return "" }
-                    if !recoverable { return mcp.result_response(id, mcp.stream_events_result(id)) }
-                    last_sent = std.sys.Clock.now()
-                    has_more = false
-                },
-            }
-            next_check = if has_more { std.sys.Clock.now() } else { std.sys.Clock.now() + start.event.check_ms * 1_000_000 }
-            continue
+        let step = mcp.push_step(mut state, std.sys.Clock.now())
+        for t in step.texts {
+            if !send(t) { return "" }
         }
-        if now - last_sent >= start.heartbeat_ms * 1_000_000 {
-            if !send(mcp.heartbeat_notification(position, id)) { return "" }
-            last_sent = now
-        }
-        if idle() { return "" }
+        if step.last is .Some(last) { return last }
+        // More events are ready at once: no wait.
+        if mcp.push_due(state) > std.sys.Clock.now() && idle() { return "" }
     }
 }

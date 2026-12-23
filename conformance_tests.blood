@@ -37,7 +37,8 @@ priv fn grade(version: str, args: Vec<str>) -> (i64, str) needs { testcontainers
     let port = std.sys.Net.local_port(listener)?
     let url = "http://localhost:${port}/mcp"
     scope {
-        let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig {}, listener) }
+        // Four reactors: streams, resumes and cancels cross connections on different threads.
+        let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { reactors: 4 }, listener) }
         let graded = try run_kit(version, url, args)
         std.tasks.Task.cancel(move server)
         graded?

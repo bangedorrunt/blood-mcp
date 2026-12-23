@@ -5,19 +5,35 @@
 /// response comes back through `deliver`.
 namespace mcp
 
-/// Where a stream's messages are written as they're emitted.
+/// Where a stream's messages are written as they're emitted. The HTTP sinks write to the
+/// stream's outbox, which the transport sends (`take_out`).
 @derive(Copy, Eq, std.Show)
 pub enum mcp.Sink {
     /// Nowhere yet: messages wait in the stream until a client reads them.
     Detached
-    /// An SSE response on socket `fd`, its events carrying ids for `Last-Event-ID` (2025-11-25).
-    Sse(i32)
-    /// An SSE response on socket `fd` without event ids (2026-07-28 streams can't be resumed).
-    Events(i32)
-    /// A plain JSON response on socket `fd`, written once by `reply`; other messages are kept.
-    Reply(i32)
+    /// An SSE response, its events carrying ids for `Last-Event-ID` (2025-11-25).
+    Sse
+    /// An SSE response without event ids (2026-07-28 streams can't be resumed).
+    Events
+    /// A plain JSON response, written once by `reply`; other messages are kept.
+    Reply
     /// Standard output, one message per line (stdio transport).
     Stdout
+}
+
+/// What the transport sends next on a stream: the text waiting, and whether the response ends
+/// once it's sent.
+pub struct mcp.StreamOut {
+    pub text: str = ""
+    pub end: bool = false
+    /// Whether the stream exists.
+    pub known: bool = true
+}
+
+/// The answer a request's stream got: a status and a JSON body, once there is one.
+pub struct mcp.Answer {
+    pub status: u16
+    pub body: str
 }
 
 priv struct SessionState {
@@ -40,6 +56,20 @@ priv struct StreamState {
     events: Vec<str> = []
     done: bool = false
     replied: bool = false
+    /// Text for the transport to send, and whether the response ends after it.
+    out: str = ""
+    end: bool = false
+    /// The client went away.
+    gone: bool = false
+    /// A keep-alive comment sent when nothing else was for `ping_ns`, and when the last
+    /// text went out.
+    ping: str = ""
+    ping_ns: u64 = 0
+    sent_ns: u64 = 0
+    /// The request's answer, for a transport that waits for it (`answer`).
+    answer: Option<mcp.Answer> = .None
+    /// One of the two holders of a waited-for stream let it go (`let_go`).
+    let_go: bool = false
 }
 
 /// The notification types a `subscriptions/listen` stream opted in to.
@@ -178,6 +208,28 @@ pub shareable service mcp.Sessions {
     /// Whether the client closed the connection a 2026-07-28 HTTP request's answer goes to,
     /// which cancels the request.
     fn peer_gone(stream: u64) -> bool;
+    /// Takes the text waiting to be sent on `stream` (and a keep-alive comment when it's
+    /// been quiet), and whether the response ends after it.
+    fn take_out(stream: u64) -> mcp.StreamOut;
+    /// Appends `text` to what's sent on `stream`, as is. Answers `false` when the client has
+    /// gone or the stream doesn't exist.
+    fn send_raw(stream: u64, text: str) -> bool;
+    /// Ends the response on `stream` once what's waiting is sent.
+    fn end_out(stream: u64);
+    /// Sends `text` on `stream` after `every_ms` with nothing else sent.
+    fn set_ping(stream: u64, text: str, every_ms: u64);
+    /// Records that the client of `stream` went away. Its messages wait for a reconnect.
+    fn left(stream: u64);
+    /// Points `stream` at a resumed SSE response: queues the events after `after`, and ends
+    /// it at once when the stream is finished. Answers whether the stream exists.
+    fn resume(stream: u64, after: u64) -> bool;
+    /// Records the answer to the request on `stream`, unless it already has one.
+    fn set_answer(stream: u64, status: u16, body: str);
+    /// The answer to the request on `stream`, once it has one.
+    fn answer(stream: u64) -> Option<mcp.Answer>;
+    /// Lets go of a stream both a waiting transport and its handler hold: the second call
+    /// forgets it.
+    fn let_go(stream: u64);
     /// Records the principal (JSON) a request on `stream` comes from, or, with stream `0`,
     /// the one `session` belongs to.
     fn set_principal(session: str, stream: u64, principal: str);
@@ -342,8 +394,9 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             if sink is .Stdout { let _ = mcp.write_sink(sink, stream, seq, message) }
             (seq, sink)
         }
-        if seq > 0 && (sink is .Sse | .Events) && !mcp.write_sink(sink, stream, seq, message) {
-            std.sync.Shared.with_mutex(state) { mut s => mcp.set_sink(mut s, stream, .Detached) }
+        if seq > 0 && (sink is .Sse | .Events) {
+            let frame = if sink is .Sse { mcp.sse_event(mcp.event_id(stream, seq), message) } else { "data: ${message}\n\n" }
+            std.sync.Shared.with_mutex(state) { mut s => let _ = mcp.queue_out(mut s, stream, frame) }
         }
         seq
     }
@@ -357,15 +410,21 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             sink
         }
         match sink {
-            .Reply(raw) => {
-                let ok = mcp.write_frame(raw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${message.len()}\r\nConnection: close\r\n\r\n${message}")
-                mcp.shutdown_raw(raw)
-                ok
+            .Reply => {
+                std.sync.Shared.with_mutex(state) { mut s =>
+                    if s.streams.remove(stream) is .Some(st) {
+                        if st.answer.is_none() { st.answer = .Some(mcp.Answer { status: 200, body: message.clone() }) }
+                        s.streams.insert(stream, st)
+                    }
+                }
+                true
             },
-            .Events(raw) => {
-                let ok = mcp.write_frame(raw, "data: ${message}\n\n")
-                mcp.shutdown_raw(raw)
-                ok
+            .Events => {
+                std.sync.Shared.with_mutex(state) { mut s =>
+                    let ok = mcp.queue_out(mut s, stream, "data: ${message}\n\n")
+                    mcp.mark_end(mut s, stream)
+                    ok
+                }
             },
             .Stdout => mcp.write_sink(.Stdout, stream, 0, message),
             _ => false,
@@ -380,21 +439,11 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
         }
     }
     fn detach(stream: u64) {
-        let sink = std.sync.Shared.with_mutex(state) { mut s =>
+        std.sync.Shared.with_mutex(state) { mut s =>
             let old = mcp.sink_of(s, stream)
             mcp.set_sink(mut s, stream, .Detached)
-            old
-        }
-        let raw_fd = match sink {
-            .Sse(r) => r,
-            .Events(r) => r,
-            _ => -1,
-        }
-        if raw_fd >= 0 {
-            let raw = raw_fd
-            let fd = std.os.from_raw(raw)
-            std.sys.Net.shutdown_write(fd) ?? ()
-            let _ = std.os.into_raw(move fd)
+            // The connection ends; the stream stays for a reconnect.
+            if old is .Sse | .Events { mcp.mark_end(mut s, stream) }
         }
     }
     fn finish(stream: u64) {
@@ -481,10 +530,96 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
         }
     }
     fn peer_gone(stream: u64) -> bool {
-        let sink = std.sync.Shared.with_mutex(state) { mut s => mcp.sink_of(s, stream) }
-        match sink {
-            .Reply(raw) | .Events(raw) => mcp.closed_by_peer(raw),
-            _ => false,
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.streams.get_view(stream) {
+                .Some(st) => st.gone,
+                .None => false,
+            }
+        }
+    }
+    fn take_out(stream: u64) -> mcp.StreamOut {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.remove(stream) else { return mcp.StreamOut { end: true, known: false } }
+            let text = std.mem.replace(mut st.out, "")
+            if !text.is_empty() {
+                st.sent_ns = now
+            } else if st.ping_ns > 0 && !st.end && now - st.sent_ns >= st.ping_ns {
+                text = st.ping.clone()
+                st.sent_ns = now
+            }
+            let end = st.end
+            s.streams.insert(stream, st)
+            mcp.StreamOut { text, end }
+        }
+    }
+    fn send_raw(stream: u64, text: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => mcp.queue_out(mut s, stream, text) }
+    }
+    fn end_out(stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s => mcp.mark_end(mut s, stream) }
+    }
+    fn set_ping(stream: u64, text: str, every_ms: u64) {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.streams.remove(stream) is .Some(st) {
+                st.ping = text.clone()
+                st.ping_ns = every_ms * 1_000_000
+                st.sent_ns = now
+                s.streams.insert(stream, st)
+            }
+        }
+    }
+    fn left(stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.streams.remove(stream) is .Some(st) {
+                st.gone = true
+                st.out = ""
+                if st.sink is .Sse | .Events | .Reply { st.sink = .Detached }
+                s.streams.insert(stream, st)
+            }
+        }
+    }
+    fn resume(stream: u64, after: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.remove(stream) else { return false }
+            let out = ""
+            for i in after..st.events.len() { out.push(mcp.sse_event(mcp.event_id(stream, i + 1), st.events[i])) }
+            st.out = out
+            st.gone = false
+            st.end = st.done
+            st.sink = if st.done { .Detached } else { .Sse }
+            s.streams.insert(stream, st)
+            true
+        }
+    }
+    fn set_answer(stream: u64, status: u16, body: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.streams.remove(stream) is .Some(st) {
+                if st.answer.is_none() { st.answer = .Some(mcp.Answer { status, body: body.clone() }) }
+                s.streams.insert(stream, st)
+            }
+        }
+    }
+    fn answer(stream: u64) -> Option<mcp.Answer> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.streams.get_view(stream) {
+                .Some(st) => st.answer.clone(),
+                .None => Option<mcp.Answer>.None,
+            }
+        }
+    }
+    fn let_go(stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.remove(stream) else { return }
+            if st.let_go {
+                let _ = s.listeners.remove(stream)
+                let _ = s.stream_tasks.remove(stream)
+                let _ = s.stream_principals.remove(stream)
+                return
+            }
+            st.let_go = true
+            s.streams.insert(stream, st)
         }
     }
     fn state_key() -> [u8; 32] { key }
@@ -650,30 +785,32 @@ pub fn mcp.parse_event_id(id: str) -> Option<(u64, u64)> {
 pub fn mcp.sse_event(id: str, data: str) -> str { "id: ${id}\ndata: ${data}\n\n" }
 
 /// Writes message `seq` of `stream` to `sink`. Answers `false` when the sink is gone.
-priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> bool needs { std.sys.Stdio } {
     match sink {
         .Detached => true,
         .Stdout => {
             let line = "${message}\n"
             (try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())).is_ok()
         },
-        .Events(raw) => mcp.write_frame(raw, "data: ${message}\n\n"),
-        .Reply(_) => true,
-        .Sse(raw) => {
-            let fd = std.os.from_raw(raw)
-            let frame = mcp.sse_event(mcp.event_id(stream, seq), message)
-            let ok = (try std.sys.Net.send(fd, std.bytes.of_str(frame).view_of())).is_ok()
-            let _ = std.os.into_raw(move fd)
-            ok
-        },
+        // The HTTP sinks are written by `emit` into the stream's outbox.
+        .Events | .Reply | .Sse => true,
     }
 }
 
-priv fn mcp.write_frame(raw: i32, frame: str) -> bool needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
-    let ok = (try std.sys.Net.send(fd, std.bytes.of_str(frame).view_of())).is_ok()
-    let _ = std.os.into_raw(move fd)
+/// Appends `text` to what's sent on `stream`. Answers `false` when the client has gone.
+priv fn mcp.queue_out(mut s: State, stream: u64, text: str) -> bool {
+    let .Some(st) = s.streams.remove(stream) else { return false }
+    let ok = !st.gone && !st.end
+    if ok { st.out.push(text) }
+    s.streams.insert(stream, st)
     ok
+}
+
+priv fn mcp.mark_end(mut s: State, stream: u64) {
+    if s.streams.remove(stream) is .Some(st) {
+        st.end = true
+        s.streams.insert(stream, st)
+    }
 }
 
 /// The wall-clock time as RFC 3339 text.
@@ -681,35 +818,3 @@ pub fn mcp.now_text() -> str needs { std.sys.Clock } {
     std.time.format_rfc3339(std.sys.Clock.wall())
 }
 
-/// Whether the peer closed socket `raw`: it polls readable with nothing to read, or hung up.
-/// Reads nothing, so a request the client sends next is left in place.
-priv fn mcp.closed_by_peer(raw: i32) -> bool needs { std.sys.Net, std.sys.Poll } {
-    let polled = try {
-        let p = std.sys.Poll.open()?
-        defer { std.sys.Poll.close(mut p) ?? () }
-        std.sys.Poll.register(mut p, raw, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        let out: Vec<std.sys.PollEvent> = []
-        let _ = std.sys.Poll.wait(mut p, mut out, .Some(0))?
-        match out.get_view(0) {
-            .Some(e) => (e.readable, e.hangup || e.error),
-            .None => (false, false),
-        }
-    }
-    let (readable, hung_up) = match polled {
-        .Ok(r) => r,
-        // A poller that can't be opened tells nothing: assume the client is still there.
-        .Err(_) => return false,
-    }
-    if hung_up { return true }
-    if !readable { return false }
-    let fd = std.os.from_raw(raw)
-    let pending = std.sys.Net.readable(fd) ?? 1
-    let _ = std.os.into_raw(move fd)
-    pending == 0
-}
-
-priv fn mcp.shutdown_raw(raw: i32) needs { std.sys.Net } {
-    let fd = std.os.from_raw(raw)
-    std.sys.Net.shutdown_write(fd) ?? ()
-    let _ = std.os.into_raw(move fd)
-}

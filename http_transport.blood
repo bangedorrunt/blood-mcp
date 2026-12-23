@@ -8,16 +8,20 @@ namespace mcp
 pub struct mcp.HttpConfig {
     /// The MCP endpoint's path.
     pub path: str = "/mcp"
-    /// How many requests are served at once. Each open SSE stream holds one for its life; an
-    /// idle keep-alive connection holds none: it waits with the others, in one poller.
+    /// How many handlers run at once. A stream holds a worker only while its handler (or an
+    /// Events check) runs; connections, idle or streaming, are the reactors'.
     pub workers: u64 = 16
+    /// How many reactor threads hold connections and write responses. Each takes connections
+    /// from the listener and has its share of `workers`.
+    pub reactors: u64 = 1
     /// Host names the `Host` and `Origin` headers may carry (ports aside). Empty allows only
     /// `localhost`, `127.0.0.1` and `[::1]`, which protects a local server from DNS rebinding.
     /// `"*"` allows any: for a public server behind a router that names it by several hosts.
     pub allowed_hosts: Vec<str> = []
     /// How long an idle keep-alive connection stays open.
     pub idle_ms: u64 = 30_000
-    /// How long a request may take to arrive once its first bytes have.
+    /// The longest pause between a request's bytes once its first have arrived. The whole
+    /// request must arrive within `idle_ms`.
     pub request_ms: u64 = 10_000
     /// The most connections open at once, idle ones included. Past it, new connections wait
     /// to be accepted.
@@ -26,6 +30,16 @@ pub struct mcp.HttpConfig {
     pub max_body: u64 = 4_194_304
     /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
     pub retry_ms: u64 = 500
+    /// Who answers a `GET` of `path` that the program has a route for too, when its `Accept`
+    /// ranks `text/event-stream` as high as anything else it lists.
+    pub on_tie: mcp.Tie = .Mcp
+}
+
+/// Who wins a tie on a route MCP shares with the program.
+@derive(Copy, Eq, Show)
+pub enum mcp.Tie {
+    Mcp
+    Program
 }
 
 /// A listener on `127.0.0.1:port`; port `0` picks a free one (see `std.sys.Net.local_port`).
@@ -34,60 +48,29 @@ pub fn mcp.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
 }
 
 /// Serves MCP over Streamable HTTP on `listener` until the enclosing task scope is cancelled,
-/// with `config.workers` requests at a time.
+/// with `config.workers` handlers at a time.
 pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.os.Fd) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    provide { mcp.TokenVerifier.None, mcp.HttpRoutes.None } { mcp.serve_listener(server, config, .None, listener) }
-}
-
-/// A request to the HTTP server, as `mcp.HttpRoutes` sees it.
-pub struct mcp.HttpExchange {
-    /// `GET`, `POST`, ...
-    pub method: str
-    pub path: str
-    /// What follows `?` in the target, or `""`.
-    pub query: str
-    /// Every header, its name in lower case.
-    pub headers: Vec<(str, str)>
-    pub body: str
-}
-
-/// The value of header `name` (lower case), or `""`.
-pub fn mcp.HttpExchange.header(e: mcp.HttpExchange, name: str) -> str {
-    for (n, v) in e.headers {
-        if n == name { return v.clone() }
+    provide { mcp.TokenVerifier.None } {
+        provide { mcp.Routes.None } { mcp.serve_listener(server, config, .None, listener) }
     }
-    ""
 }
 
-/// An answer to a request on another path than the MCP endpoint.
-pub struct mcp.HttpReply {
-    pub status: u16 = 200
-    pub content_type: str = "application/json"
-    pub body: str = ""
-    /// More header lines, each ending in `\r\n`.
-    pub headers: str = ""
-}
-
-/// The rest of a site the MCP server is part of: other paths, and a look at every request.
-pub shareable service mcp.HttpRoutes {
-    /// Sees each request as it arrives, before it's answered: for logging.
-    fn observe(req: mcp.HttpExchange);
-    /// Answers a request to a path other than the MCP endpoint's, or `None` for a `404`; also a
-    /// `GET` of the MCP endpoint that doesn't accept `text/event-stream`, which is a browser's,
-    /// not a client's, or `None` for MCP's own answer (`406`).
-    fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply>;
-}
-
-/// Only the MCP endpoint.
-pub layer mcp.HttpRoutes.None: mcp.HttpRoutes {
-    fn observe(_req: mcp.HttpExchange) {}
-    fn route(_req: mcp.HttpExchange) -> Option<mcp.HttpReply> { .None }
-}
-
-/// `serve_http` (or with `auth`, `serve_http_auth`) for a server with other routes too: a
-/// request to another path than `config.path` goes to `mcp.HttpRoutes.route`, and so does a
-/// `GET` of `config.path` that doesn't accept `text/event-stream` (a page about the server).
-pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// `serve_http` (or with `auth`, `serve_http_auth`) mounted in a program's own pkg/http routes,
+/// which `mcp.Routes` provides on each reactor thread. Its `http.Exchange` (a
+/// `@derive(http.Api)` service's `App` under `http.Exchange.FromApp`, say) answers every
+/// request but MCP's.
+///
+/// MCP takes `POST`, `GET` and `DELETE` on `config.path`, and with `auth` the Protected
+/// Resource Metadata paths. The program may have a `GET` or `DELETE` route on `config.path`
+/// too: MCP answers a `GET` whose `Accept` lists `text/event-stream` above all else it lists
+/// (`config.on_tie` settles a tie), and a `DELETE` with an `Mcp-Session-Id`; the program's
+/// route answers the rest, with its own body plan. A program `POST` on `config.path` is a
+/// `RouteConflict`, and serving ends at once.
+///
+/// The program's `check_head` sees every request, MCP's included: for logging, or to refuse
+/// one. Its `BodyPlan.Worker` routes run on the `http.WorkerHandler` it provides
+/// (`http.WorkerHandler.None` when it has none).
+pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     mcp.serve_listener(server, config, auth, listener)
 }
 
@@ -95,84 +78,215 @@ pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
 /// `mcp.TokenVerifier` accepts, issued for `auth.resource` and holding `auth.required_scopes`.
 /// The Protected Resource Metadata is served at its well-known paths.
 pub fn mcp.serve_http_auth(server: mcp.Server, config: mcp.HttpConfig, auth: mcp.AuthConfig, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    provide { mcp.HttpRoutes.None } { mcp.serve_listener(server, config, .Some(auth.clone()), listener) }
+    provide { mcp.Routes.None } { mcp.serve_listener(server, config, .Some(auth.clone()), listener) }
 }
 
-priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    std.sys.Net.set_nonblocking(listener, true) ?? ()
-    let raw = listener.borrow().raw_fd()
-    // Webhook deliveries run on workers of their own beside the connections.
+/// A program's own routes, beside MCP's. pkg/http's `http.Exchange` belongs to one reactor
+/// thread, so `serve` runs on each: it provides the program's `http.Exchange` and
+/// `http.WorkerHandler` there, and calls `mcp.serve_reactor(r)` under them.
+pub shareable service mcp.Routes {
+    fn serve(r: mcp.Reactor);
+}
+
+/// No routes of the program's own.
+pub layer mcp.Routes.None: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { mcp.NoRoutes, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+/// No routes of the program's own: every request but MCP's gets `404` (or `405`).
+pub layer mcp.NoRoutes: http.Exchange {
+    fn routes(mut _b: http.RouterBuilder) fails { http.RouteConflict } {}
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(http.unmatched_response(req) ?? http.Response.text(404u16, "not found"))
+    }
+}
+
+/// One reactor thread's share of a server, for `mcp.serve_reactor`.
+pub linear struct mcp.Reactor {
+    priv server: mcp.Server
+    priv config: mcp.HttpConfig
+    priv auth: Option<mcp.AuthConfig>
+    /// The listener's descriptor, which the caller of `serve_http_with` owns.
+    priv listener: i32
+    priv jobs: std.sync.Sink<Job>
+    priv table: std.sync.Shared<std.sync.Mutex<ConnTable>>
+    priv shard: u64
+    priv shards: u64
+}
+
+// Serving, over pkg/http's reactor: one thread holds every connection and writes every
+// response. Requests run on a worker pool (`McpWorker`), which answers JSON at once or opens a
+// stream: a session stream whose outbox the reactor sends (`McpExchange.pull`), fed by the
+// handler on a stream runner (`mcp.stream_runner`).
+
+/// What a connection's current exchange is, so that `on_close` knows what its end means.
+@derive(Copy, Eq)
+priv enum ConnKind {
+    /// A 2025-11-25 request's SSE stream, or a resumed one: it outlives its connection.
+    Legacy
+    /// A 2026-07-28 request's SSE stream, or an `events/stream`: closing it cancels.
+    Modern
+    /// A worker waiting for the answer to a request a runner handles.
+    Waiting
+    /// A session's standalone `GET` stream.
+    Standalone
+    /// A `subscriptions/listen` stream.
+    Listen
+}
+
+/// Each connection's open exchange: its stream and what it is.
+priv struct ConnTable {
+    conns: Map<u64, (u64, ConnKind)> = Map.new()
+}
+
+/// Work for the stream runners: a handler whose messages go out on a stream.
+priv enum Job {
+    /// A 2025-11-25 request on `session`, answered on its SSE stream.
+    Legacy { server: mcp.Server, session: str, stream: u64, msg: mcp.Incoming }
+    /// A 2026-07-28 request. Streaming, its answer goes out on its SSE stream; else it's the
+    /// stream's `answer`, which a worker waits for.
+    Modern { server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta, streaming: bool }
+    /// An `events/stream` push subscription: its first notifications, then it joins the
+    /// `PushTable`.
+    Push { start: mcp.PushStart, id: str, principal: str, stream: u64 }
+    /// One step of the push subscription on `stream`, which the push clock found due.
+    PushStep { stream: u64 }
+}
+
+/// The push subscriptions being followed, by stream. Between steps they hold no runner.
+priv struct PushTable {
+    subs: Map<u64, PushEntry> = Map.new()
+}
+
+priv struct PushEntry {
+    state: mcp.PushState
+    /// A runner has its step.
+    busy: bool = false
+}
+
+/// How often the push clock looks for subscriptions with a step due.
+priv const PUSH_TICK_MS: i64 = 50
+
+/// Heads of the pkg/http workers, across every reactor: they answer requests, so blocking
+/// handlers don't stall a reactor. The rest of `config.workers` run streams.
+priv fn mcp.pool_workers(config: mcp.HttpConfig) -> u64 needs { std.tasks.Tasks } {
+    let cap = http.WorkerPool.max_workers() / 2
+    std.num.max(1, std.num.min(config.workers, cap))
+}
+
+/// How many reactors serve: `config.reactors`, at least one, and no more than there are pool
+/// workers, since each needs one of its own.
+priv fn mcp.reactor_count(config: mcp.HttpConfig) -> u64 needs { std.tasks.Tasks } {
+    std.num.max(1, std.num.min(std.num.min(config.reactors, RUN_GROUP), mcp.pool_workers(config)))
+}
+
+priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.Routes, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let webhook_workers = mcp.Webhooks.workers()
-    let opened = try std.sys.Poll.open()
-    let .Ok(poll) = move opened else {
-        // No poller: each worker accepts and serves one connection at a time.
-        mcp.serve_without_poller(server, config, auth, raw, webhook_workers)
-        return
-    }
-    let made = try poll.waker(std.sys.Token { raw: WAKE_TOKEN })
-    let .Ok(waker) = move made else {
-        std.sys.Poll.close(mut poll) ?? ()
-        mcp.serve_without_poller(server, config, auth, raw, webhook_workers)
-        return
-    }
-    defer std.sys.Waker.release(move waker)
-    // The poller hands a connection with something to read to a worker (`ready`); the worker
-    // serves what's there and hands it back (`back`), waking the poller.
-    let ready: std.sync.Channel<Conn> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move ready)
-    let back: std.sync.Channel<Conn> = std.sync.Channel.unbounded()
-    defer std.sync.Channel.release(move back)
-    let shared = std.sync.Shared.new_mutex<std.sys.Poller>(poll)
-    defer std.sync.Shared.release_mutex(move shared)
-    // Each role runs in a task group of its own: one `run_workers` call runs at most
-    // `RUN_GROUP` tasks at once, so a single group of all of them would leave some waiting.
+    let jobs: std.sync.Channel<Job> = std.sync.Channel.unbounded()
+    defer std.sync.Channel.release(move jobs)
+    let table = std.sync.Shared.new_mutex<ConnTable>(ConnTable {})
+    defer std.sync.Shared.release_mutex(move table)
+    let pushes = std.sync.Shared.new_mutex<PushTable>(PushTable {})
+    defer std.sync.Shared.release_mutex(move pushes)
+    let reactors = mcp.reactor_count(config)
     scope {
-        let poller = fork { mcp.conn_poller(config, raw, ready, back, shared) }
+        let runners = fork { mcp.stream_runners(jobs, pushes, config.workers) }
+        let clock = fork { mcp.push_clock(jobs, pushes) }
         let hooks = fork { mcp.webhook_workers(webhook_workers) }
-        mcp.conn_workers(server, config, auth, ready, back, waker, config.workers)
-        std.tasks.Task.join_ok(move poller)
+        // Each reactor waits on the one listener, and the kernel hands a new connection to one
+        // of them.
+        let raw = listener.borrow().raw_fd()
+        let _ = std.tasks.run_workers(reactors) { shard => mcp.run_reactor(server, config, auth, raw, jobs, table, shard, reactors) }
+        jobs.close()
+        std.tasks.Task.join_ok(move runners)
+        std.tasks.Task.join_ok(move clock)
         std.tasks.Task.join_ok(move hooks)
+    }
+}
+
+/// Hands reactor `shard` to the program's `mcp.Routes`.
+priv fn mcp.run_reactor(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, jobs: std.sync.Channel<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64, shards: u64) needs { mcp.Routes } {
+    let r = mcp.Reactor { server: server.clone(), config: config.clone(), auth: auth.clone(), listener, jobs: jobs.sink(), table: table.share(), shard, shards }
+    mcp.Routes.serve(r)
+    let mcp.Reactor { jobs, table, .. } = move r
+    std.sync.Sink.release(move jobs)
+    std.sync.Shared.release_mutex(move table)
+}
+
+/// Serves reactor `r` under the program's `http.Exchange` and `http.WorkerHandler`, with a worker
+/// pool of its own (pkg/http binds a pool to one reactor), until the scope is cancelled or the
+/// listener fails. For `mcp.Routes.serve`.
+pub fn mcp.serve_reactor(r: mcp.Reactor) needs { mcp.Features, mcp.TokenVerifier, http.Exchange, http.WorkerHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    let server = r.server
+    let config = r.config
+    let auth = r.auth
+    let jobs = r.jobs
+    let table = r.table
+    let shard = r.shard
+    let shards = r.shards
+    let total = mcp.pool_workers(config)
+    // The first shards take what doesn't divide evenly.
+    let workers = total / shards + (if shard < total % shards { 1 } else { 0 })
+    let max_conns = std.num.max(1, config.max_connections / shards)
+    let made = try http.WorkerPool.new(http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: max_conns },
+        workers,
+        max_response_bytes: config.max_body * 4 + 1_048_576,
+    })
+    // Without a pool (no threads to be had), this reactor can't serve.
+    let .Ok(pool) = move made else { return }
+    defer pool.release()
+    let options = http.ServeOptions {
+        addr: 0u32,
+        config: http.Config { max_body: config.max_body, idle_ms: config.idle_ms, read_progress_ms: config.request_ms, queue_at_cap: true },
+        max_conns,
+        // Streams resume, and cancellation is noticed, each turn.
+        tick_ms: .Some(10),
+        drain_ms: 1_000,
+    }
+    scope {
+        let pool_task = fork { provide { McpWorker(server, config, auth, jobs, table, shard), http.SseHub.None } { pool.run() } }
+        provide { McpExchange(server, config, auth, jobs, table, shard), CancelTicker, http.SseHub.None, http.WorkerLane.FromPool(pool), http.PipeLane.None } {
+            // The routes don't conflict, and a listener that fails ends serving, as `serve_http`
+            // documents.
+            let listener = std.os.from_raw(r.listener)
+            let _ended: Option<()> = try http.serve_exchange_on(listener, options)
+            let _ = std.os.into_raw(move listener)
+        }
+        pool.close()
+        std.tasks.Task.join_ok(move pool_task)
+    }
+}
+
+/// The `ConnTable` key of connection `conn` on reactor `shard`. A reactor's connection ids
+/// are its own; a slot is below `2^24` (`max_connections` is), so the shard fits above it.
+priv fn mcp.conn_key(shard: u64, conn: http.ConnId) -> u64 {
+    conn.raw() | (shard << 24)
+}
+
+/// Stops the server once the task scope serving it is cancelled.
+priv layer CancelTicker: http.Ticker {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        if std.tasks.scope_cancelled() { http.TickAction.Stop } else { http.TickAction.Continue }
     }
 }
 
 /// The most tasks one `std.tasks.run_workers` call runs at once.
 priv const RUN_GROUP: u64 = 64
 
-/// `n` workers serving the poller's connections, in groups of at most `RUN_GROUP`, each group a
-/// task of its own so that all of them run at once.
-priv fn mcp.conn_workers(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, waker: std.sys.Waker, n: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+/// `n` stream runners, in groups of at most `RUN_GROUP`, each group a task of its own so that
+/// all of them run at once.
+priv fn mcp.stream_runners(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std.sync.Mutex<PushTable>>, n: u64) needs { mcp.Features, std.tasks.Tasks } {
     if n == 0 { return }
     if n <= RUN_GROUP {
-        let _ = std.tasks.run_workers(n) { _ => mcp.conn_worker(server, config, auth, ready, back, waker) }
+        let _ = std.tasks.run_workers(n) { _ => mcp.stream_runner(jobs, pushes) }
         return
     }
     scope {
-        let rest = fork { mcp.conn_workers(server, config, auth, ready, back, waker, n - RUN_GROUP) }
-        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.conn_worker(server, config, auth, ready, back, waker) }
-        std.tasks.Task.join_ok(move rest)
-    }
-}
-
-/// Serving with no poller: `config.workers` workers that each accept and serve one connection
-/// at a time, beside the webhook workers.
-priv fn mcp.serve_without_poller(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, webhook_workers: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    scope {
-        let hooks = fork { mcp.webhook_workers(webhook_workers) }
-        mcp.accept_workers(server, config, auth, listener, config.workers)
-        std.tasks.Task.join_ok(move hooks)
-    }
-}
-
-/// `n` accepting workers, in groups of at most `RUN_GROUP`.
-priv fn mcp.accept_workers(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32, n: u64) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    if n == 0 { return }
-    if n <= RUN_GROUP {
-        let _ = std.tasks.run_workers(n) { _ => mcp.accept_loop(server, config, auth, listener) }
-        return
-    }
-    scope {
-        let rest = fork { mcp.accept_workers(server, config, auth, listener, n - RUN_GROUP) }
-        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.accept_loop(server, config, auth, listener) }
+        let rest = fork { mcp.stream_runners(jobs, pushes, n - RUN_GROUP) }
+        let _ = std.tasks.run_workers(RUN_GROUP) { _ => mcp.stream_runner(jobs, pushes) }
         std.tasks.Task.join_ok(move rest)
     }
 }
@@ -191,173 +305,249 @@ priv fn mcp.webhook_workers(n: u64) needs { mcp.Webhooks, std.sys.Clock, std.tas
     }
 }
 
-/// The poller's tokens: its waker, the listener, and each connection's descriptor past these.
-priv const WAKE_TOKEN: u64 = 0
-priv const LISTEN_TOKEN: u64 = 1
-priv const CONN_TOKEN_BASE: u64 = 16
-
-/// How long a worker with nothing else to do waits for a connection's next request before
-/// handing it back to the poller.
-priv const LINGER_MS: u64 = 2
-
-/// A connection between requests: its descriptor (owned), the bytes read past the last
-/// request, and since when it's been idle.
-priv struct Conn {
-    fd: i32
-    buf: Vec<u8>
-    idle_since: u64 = 0
-}
-
-priv fn mcp.close_fd(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
-
-/// Holds the listener and every idle connection in one poller: accepts new connections, hands
-/// one with something to read to a worker, takes connections back from workers, and closes
-/// those idle past `config.idle_ms`. On cancellation it closes them all and closes `ready`.
-priv fn mcp.conn_poller(config: mcp.HttpConfig, listener: i32, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, shared: std.sync.Shared<std.sync.Mutex<std.sys.Poller>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let idle: Map<i32, Conn> = Map.new()
-    // Connections open, idle or with a worker.
-    let open: u64 = 0
-    let listening = false
-    let events: Vec<std.sys.PollEvent> = []
-    loop {
-        if std.tasks.scope_cancelled() { break }
-        // Accept while under the limit; past it, leave new connections in the backlog.
-        let want_listen = open < config.max_connections
-        if want_listen != listening {
-            let changed = std.sync.Shared.with_mutex(shared) { mut p =>
-                if want_listen { (try std.sys.Poll.register(mut p, listener, std.sys.Token { raw: LISTEN_TOKEN }, std.sys.Interest.of(.Readable))).is_ok() }
-                else { (try std.sys.Poll.deregister(mut p, listener)).is_ok() }
-            }
-            if changed { listening = want_listen }
-        }
-        let now = std.sys.Clock.now()
-        let idle_ns = config.idle_ms * 1_000_000
-        // Wake for the next idle deadline, and at least every 250 ms to see cancellation.
-        let wait_ns: u64 = 250_000_000
-        for fd in idle.keys_view() {
-            let since = (idle.get_view(fd) ?? continue).idle_since
-            let due = since + idle_ns
-            if due <= now { continue }
-            if due - now < wait_ns { wait_ns = due - now }
-        }
-        events.clear()
-        let _ = std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.wait(mut p, mut events, .Some(wait_ns)) ?? 0 }
-        // Connections back from workers: served again at once if a request is already here,
-        // else idle.
-        let returned: Vec<Conn> = []
-        let _ = back.drain(mut returned)
-        for c in returned {
-            if c.fd < 0 {
-                // A worker closed one.
-                if open > 0 { open -= 1 }
-                continue
-            }
-            let fd = c.fd
-            let registered = std.sync.Shared.with_mutex(shared) { mut p =>
-                (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() + CONN_TOKEN_BASE }, std.sys.Interest.of(.Readable))).is_ok()
-            }
-            if !registered {
-                mcp.close_fd(fd)
-                if open > 0 { open -= 1 }
-                continue
-            }
-            idle.insert(fd, Conn { fd, buf: c.buf.clone(), idle_since: std.sys.Clock.now() })
-        }
-        for ev in events {
-            if ev.token.raw == WAKE_TOKEN { continue }
-            if ev.token.raw == LISTEN_TOKEN {
-                // Every connection waiting, up to the limit.
-                while open < config.max_connections {
-                    let lfd = std.os.from_raw(listener)
-                    let r = try std.sys.Net.accept_nonblocking(lfd)
-                    let _ = std.os.into_raw(move lfd)
-                    let .Ok(conn) = move r else { break }
-                    std.sys.Net.set_nonblocking(conn, true) ?? ()
-                    let fd = std.os.into_raw(move conn)
-                    open += 1
-                    // A client usually sends its request with the connection: if it's here, a
-                    // worker gets the connection at once, without a turn through the poller.
-                    let first = std.bytes.Bytes.new()
-                    if mcp.read_now(fd, mut first) {
-                        let sent = ready.send(Conn { fd, buf: first.view_of().to_vec() })
-                        if sent is .Err(_) {
-                            mcp.close_fd(fd)
-                            open -= 1
-                        }
-                        continue
-                    }
-                    let registered = std.sync.Shared.with_mutex(shared) { mut p =>
-                        (try std.sys.Poll.register(mut p, fd, std.sys.Token { raw: fd.to_u64() + CONN_TOKEN_BASE }, std.sys.Interest.of(.Readable))).is_ok()
-                    }
-                    if !registered {
-                        mcp.close_fd(fd)
-                        open -= 1
-                        continue
-                    }
-                    idle.insert(fd, Conn { fd, buf: [], idle_since: std.sys.Clock.now() })
-                }
-                continue
-            }
-            if ev.token.raw < CONN_TOKEN_BASE { continue }
-            let fd = (ev.token.raw - CONN_TOKEN_BASE).to_i32()
-            let .Some(c) = idle.remove(fd) else { continue }
-            // Readable, closed or failed: a worker reads it and finds out which.
-            std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.deregister(mut p, fd) ?? () }
-            let sent = ready.send(c)
-            if sent is .Err(_) {
-                mcp.close_fd(fd)
-                if open > 0 { open -= 1 }
-            }
-        }
-        // Idle too long.
-        let now2 = std.sys.Clock.now()
-        let expired: Vec<i32> = []
-        for fd in idle.keys_view() {
-            let since = (idle.get_view(fd) ?? continue).idle_since
-            if now2 - since >= idle_ns { expired.push(fd) }
-        }
-        for fd in expired {
-            let _ = idle.remove(fd)
-            std.sync.Shared.with_mutex(shared) { mut p => std.sys.Poll.deregister(mut p, fd) ?? () }
-            mcp.close_fd(fd)
-            if open > 0 { open -= 1 }
-        }
-    }
-    for fd in idle.keys_view() { mcp.close_fd(fd) }
-    ready.close()
-}
-
-/// Serves connections the poller hands over: the requests that are there, then hands the
-/// connection back, or closes it. Returns once `ready` is closed or the scope is cancelled.
-priv fn mcp.conn_worker(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, ready: std.sync.Channel<Conn>, back: std.sync.Channel<Conn>, waker: std.sys.Waker) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+/// Runs jobs until `jobs` closes or the scope is cancelled.
+priv fn mcp.stream_runner(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std.sync.Mutex<PushTable>>) needs { mcp.Features } {
     loop {
         if std.tasks.scope_cancelled() { return }
-        let r = ready.recv_timeout(250_000_000)
-        let .Ok(c) = move r else {
-            if ready.is_closed() { return }
+        let r = jobs.recv_timeout(250_000_000)
+        let .Ok(job) = move r else {
+            if jobs.is_closed() { return }
             continue
         }
-        let fd = c.fd
-        let buf = std.bytes.Bytes.new()
-        buf.push_bytes(c.buf.view_of())
-        // Serve each request already here; keep-alive with nothing more to read goes back.
-        let keep = loop {
-            let .Some(req) = mcp.read_request(config, fd, mut buf) else { break false }
-            if !mcp.respond(server, config, auth, fd, req) { break false }
-            // The next request may be here already, or about to be: when no other connection
-            // waits for a worker, wait a moment for it rather than hand the connection back.
-            if buf.is_empty() && !mcp.read_now(fd, mut buf) {
-                if ready.len() > 0 || !mcp.wait_readable(fd, LINGER_MS) || !mcp.read_now(fd, mut buf) { break true }
-            }
-        }
-        if keep {
-            let _ = back.send(Conn { fd, buf: buf.view_of().to_vec() })
-        } else {
-            mcp.close_fd(fd)
-            let _ = back.send(Conn { fd: -1, buf: [] })
-        }
-        waker.wake()
+        mcp.run_job(job, pushes)
     }
+}
+
+priv fn mcp.run_job(job: Job, pushes: std.sync.Shared<std.sync.Mutex<PushTable>>) needs { mcp.Features } {
+    match job {
+        .Legacy { server, session, stream, msg } => {
+            let reply = mcp.handle(server, session, stream, msg)
+            let _ = mcp.Sessions.emit(stream, reply)
+            mcp.Sessions.finish(stream)
+            mcp.Sessions.end_out(stream)
+            // Gone mid-way: the messages wait for a resume, unless the handler detached.
+            if mcp.Sessions.peer_gone(stream) && !mcp.Sessions.backlog(stream, 0).known { mcp.Sessions.drop_stream(stream) }
+        },
+        .Modern { server, stream, msg, meta, streaming } => {
+            let reply = mcp.handle_modern(server, stream, msg, meta)
+            if streaming {
+                if reply.status != 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
+                mcp.Sessions.finish(stream)
+                mcp.Sessions.end_out(stream)
+                if mcp.Sessions.peer_gone(stream) { mcp.Sessions.drop_stream(stream) }
+            } else {
+                // A task's early answer is kept. The handler may still need the stream till
+                // here (a task it started), and the worker till it has the answer.
+                mcp.Sessions.set_answer(stream, reply.status, reply.body)
+                mcp.Sessions.let_go(stream)
+            }
+        },
+        .Push { start, id, principal, stream } => {
+            let (state, first) = mcp.push_begin(start, id, principal)
+            if !mcp.push_send(stream, first) {
+                mcp.push_end(stream, "")
+                return
+            }
+            std.sync.Shared.with_mutex(pushes) { mut t => t.subs.insert(stream, PushEntry { state }) }
+        },
+        .PushStep { stream } => {
+            let found = std.sync.Shared.with_mutex(pushes) { mut t => t.subs.get_cloned(stream) }
+            let .Some(entry) = found else { return }
+            let state = entry.state
+            let step = mcp.push_step(mut state, std.sys.Clock.now())
+            let sent = mcp.push_send(stream, step.texts)
+            if sent && step.last.is_none() && !mcp.Sessions.peer_gone(stream) {
+                std.sync.Shared.with_mutex(pushes) { mut t => t.subs.insert(stream, PushEntry { state }) }
+                return
+            }
+            std.sync.Shared.with_mutex(pushes) { mut t => let _ = t.subs.remove(stream) }
+            mcp.push_end(stream, if sent { step.last ?? "" } else { "" })
+        },
+    }
+}
+
+/// Sends `texts` as SSE events on `stream`. Answers `false` once the client has gone.
+priv fn mcp.push_send(stream: u64, texts: Vec<str>) -> bool needs { mcp.Sessions } {
+    for t in texts {
+        if !mcp.Sessions.send_raw(stream, "data: ${t}\n\n") { return false }
+    }
+    true
+}
+
+/// Ends the push stream `stream`, after `last` (the final response, or `""`).
+priv fn mcp.push_end(stream: u64, last: str) needs { mcp.Sessions } {
+    if !last.is_empty() { let _ = mcp.Sessions.send_raw(stream, "data: ${last}\n\n") }
+    mcp.Sessions.end_out(stream)
+    if mcp.Sessions.peer_gone(stream) { mcp.Sessions.drop_stream(stream) }
+}
+
+/// Every `PUSH_TICK_MS`, hands the runners each push subscription with a step due, and ends
+/// those whose client went away. Stops when `jobs` closes or the scope is cancelled.
+priv fn mcp.push_clock(jobs: std.sync.Channel<Job>, pushes: std.sync.Shared<std.sync.Mutex<PushTable>>) needs { mcp.Sessions, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() || jobs.is_closed() { return }
+        std.sys.Clock.sleep(std.time.millis(PUSH_TICK_MS))
+        let now = std.sys.Clock.now()
+        let idle = std.sync.Shared.with_mutex(pushes) { mut t =>
+            let out: Vec<u64> = []
+            for stream in t.subs.keys_view() {
+                if t.subs.get_view(stream) is .Some(e) && !e.busy { out.push(stream) }
+            }
+            out
+        }
+        for stream in idle {
+            if mcp.Sessions.peer_gone(stream) {
+                std.sync.Shared.with_mutex(pushes) { mut t => let _ = t.subs.remove(stream) }
+                mcp.push_end(stream, "")
+                continue
+            }
+            let due = std.sync.Shared.with_mutex(pushes) { mut t =>
+                let .Some(e) = t.subs.remove(stream) else { return false }
+                let due = !e.busy && mcp.push_due(e.state) <= now
+                if due { e.busy = true }
+                t.subs.insert(stream, e)
+                due
+            }
+            if due { let _ = jobs.send(Job.PushStep { stream }) }
+        }
+    }
+}
+
+/// The first of MCP's route ids, above any a program's routes take.
+priv const MCP_ROUTE_BASE: u32 = 0xFFFF_FF00
+priv const MCP_POST: u32 = 0xFFFF_FF00
+priv const MCP_GET: u32 = 0xFFFF_FF01
+priv const MCP_DELETE: u32 = 0xFFFF_FF02
+priv const MCP_METADATA: u32 = 0xFFFF_FF03
+priv const MCP_METADATA_WELL_KNOWN: u32 = 0xFFFF_FF04
+
+/// MCP's routes, after the program's in `b`. A `GET` or `DELETE` the program has already is
+/// shared: its route serves both.
+priv fn mcp.add_routes(mut b: http.RouterBuilder, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>) fails { http.RouteConflict } {
+    b.add_with_plan(.Post, config.path, MCP_POST, http.BodyPlan.Worker {})?
+    // Answered on the reactor, unless checking a token may block.
+    let plan = if auth.is_some() { http.BodyPlan.Worker {} } else { http.BodyPlan.Buffer {} }
+    mcp.add_unless_taken(mut b, .Get, config.path, MCP_GET, plan)?
+    mcp.add_unless_taken(mut b, .Delete, config.path, MCP_DELETE, plan)?
+    if auth is .Some(a) {
+        let own = path_of(mcp.resource_metadata_url(a.resource))
+        mcp.add_unless_taken(mut b, .Get, own, MCP_METADATA, http.BodyPlan.Buffer {})?
+        if own != WELL_KNOWN_METADATA { mcp.add_unless_taken(mut b, .Get, WELL_KNOWN_METADATA, MCP_METADATA_WELL_KNOWN, http.BodyPlan.Buffer {})? }
+    }
+}
+
+priv const WELL_KNOWN_METADATA: str = "/.well-known/oauth-protected-resource"
+
+/// Adds a route unless `b` has one for `method` and `path` already.
+priv fn mcp.add_unless_taken(mut b: http.RouterBuilder, method: http.Method, path: str, id: u32, plan: http.BodyPlan) fails { http.RouteConflict } {
+    let probe = b.clone()
+    probe.add_with_plan(method, path, id, plan)?
+    let compiled = try probe.compile()
+    if compiled is .Err(.Duplicate { .. }) { return }
+    b.add_with_plan(method, path, id, plan)?
+}
+
+/// Whether MCP answers `req`: on one of its routes, or on a route it shares with the program,
+/// one an MCP client sends.
+priv fn mcp.is_mcp_request(config: mcp.HttpConfig, req: http.Request) -> bool {
+    if req.route_id() >= MCP_ROUTE_BASE { return true }
+    let rx = req.rx.view_of()
+    let head = req.head()
+    let target = mcp.span_text(rx, head.target)
+    let q = (try target.find("?")).ok() ?? target.len()
+    if target[0..q] != config.path { return false }
+    let headers = mcp.header_lines(mcp.span_text(rx, head.headers))
+    match head.method {
+        .Get => mcp.prefers_stream(mcp.header_in(headers, "accept"), config.on_tie),
+        .Delete => !mcp.header_in(headers, "mcp-session-id").is_empty(),
+        _ => false,
+    }
+}
+
+/// Whether `accept` ranks `text/event-stream`, listed by name, at least as high as every other
+/// type it lists (`tie` settles equal ones). A wildcard doesn't ask for a stream: a browser's
+/// `*/*` isn't an MCP client's, which MUST list `text/event-stream`.
+pub fn mcp.prefers_stream(accept: str, tie: mcp.Tie) -> bool {
+    let stream: u64 = 0
+    let other: u64 = 0
+    for part in accept.split(",") {
+        let fields = part.split(";")
+        let range = fields[0].trim().lower()
+        if range.is_empty() { continue }
+        let q = mcp.quality(fields)
+        if range == "text/event-stream" { stream = std.num.max(stream, q) } else { other = std.num.max(other, q) }
+    }
+    if stream == 0 { return false }
+    stream > other || (stream == other && tie == .Mcp)
+}
+
+/// The `q` of a media range's parameters, in thousandths (`1000` when absent; `0` when
+/// malformed, which excludes it).
+priv fn mcp.quality(fields: Vec<str>) -> u64 {
+    for i in 1..fields.len() {
+        let f = fields[i].trim()
+        if !(f.starts_with("q=") || f.starts_with("Q=")) { continue }
+        let v = f[2..f.len()].trim()
+        if v == "1" || v.starts_with("1.") { return 1000 }
+        if !v.starts_with("0") { return 0 }
+        let digits = if v.len() > 2 { v[2..std.num.min(v.len(), 5)].clone() } else { "" }
+        let n = (try std.num.parse_u64(digits)).ok() ?? 0
+        return match digits.len() {
+            1 => n * 100,
+            2 => n * 10,
+            3 => n,
+            _ => 0,
+        }
+    }
+    1000
+}
+
+/// The reactor's side, wrapping the program's `http.Exchange`: MCP's routes are added to the
+/// program's; its `GET` and `DELETE` are answered here (its `POST` goes to the workers), its
+/// streams are sent from their outboxes, and a connection's end is passed on to its stream.
+/// Everything else is the program's.
+priv layer McpExchange(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.Exchange needs { http.Exchange, mcp.Features, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        mcp.add_routes(mut b, config, auth)?
+    }
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !mcp.is_mcp_request(config, req) { return http.Exchange.handle(meta, mut req, body) }
+        let w = Wiring { server: server.clone(), config: config.clone(), auth: auth.clone(), conn: mcp.conn_key(shard, meta.conn_id) }
+        mcp.respond(w, jobs, table, mcp.request_of(req))
+    }
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        let key = mcp.conn_key(shard, meta.conn_id)
+        let ours = std.sync.Shared.with_mutex(table) { mut t => t.conns.contains(key) }
+        if !ours { return http.Exchange.pull(meta, flight, mut out) }
+        let o = mcp.Sessions.take_out(flight.raw())
+        out.push_str(o.text)
+        if o.end { http.PullStep.Done } else if o.text.is_empty() { http.PullStep.Wait } else { http.PullStep.More }
+    }
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.Exchange.on_close(meta, reason)
+        let key = mcp.conn_key(shard, meta.conn_id)
+        let found = std.sync.Shared.with_mutex(table) { mut t => t.conns.remove(key) }
+        let .Some((stream, kind)) = found else { return }
+        let normal = reason is .Closed | .Shutdown
+        match kind {
+            .Legacy => {
+                // Delivered whole: forget it. Cut short, or detached: it waits for a resume.
+                if normal && mcp.Sessions.backlog(stream, 0).done && !mcp.Sessions.is_detached(stream) { mcp.Sessions.drop_stream(stream) } else if !normal { mcp.Sessions.left(stream) }
+            },
+            .Modern => {
+                if normal { mcp.Sessions.drop_stream(stream) } else { mcp.Sessions.left(stream) }
+            },
+            .Waiting => if !normal { mcp.Sessions.left(stream) },
+            .Standalone => {
+                let session = mcp.Sessions.session_of(stream)
+                if !session.is_empty() && mcp.Sessions.standalone(session) == stream { mcp.Sessions.set_standalone(session, 0) }
+                mcp.Sessions.drop_stream(stream)
+            },
+            .Listen => mcp.Sessions.drop_stream(stream),
+        }
+    }
+    ..
 }
 
 /// A parsed request: the head's fields this transport reads, and the body.
@@ -372,139 +562,45 @@ priv struct HttpRequest {
     session: str
     protocol: str
     last_event_id: str
-    keep_alive: bool
     body: str
     /// Every header, its name in lower case and its value trimmed, in order.
     headers: Vec<(str, str)>
 }
 
-priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    loop {
-        if std.tasks.scope_cancelled() { return }
-        let lfd = std.os.from_raw(listener)
-        let r = try std.sys.Net.accept_nonblocking(lfd)
-        let _ = std.os.into_raw(move lfd)
-        match move r {
-            .Ok(conn) => {
-                std.sys.Net.set_nonblocking(conn, true) ?? ()
-                mcp.serve_conn(server, config, auth, conn.borrow().raw_fd())
-                std.sys.Net.close_quiet(move conn)
-            },
-            .Err(_) => {
-                let _ = mcp.wait_readable(listener, 200)
-            },
-        }
-    }
-}
-
-/// Waits up to `timeout_ms` for `fd` to be readable (or the scope to be cancelled).
-priv fn mcp.wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
-    try {
-        let p = std.sys.Poll.open()?
-        defer { std.sys.Poll.close(mut p) ?? () }
-        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
-        let out: Vec<std.sys.PollEvent> = []
-        std.sys.Poll.wait(mut p, mut out, .Some(timeout_ms * 1_000_000))? > 0
-    } catch {
-        // A poller that can't be opened: let the caller retry the read.
-        std.sys.IoError { .. } => true,
-    }
-}
-
-/// Serves the requests on connection `fd` until it closes, goes idle or asks to close.
-priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let buf = std.bytes.Bytes.new()
-    loop {
-        let .Some(req) = mcp.read_request(config, fd, mut buf) else { return }
-        if !mcp.respond(server, config, auth, fd, req) { return }
-    }
-}
-
-/// Whatever `fd` has to read now, appended to `buf`, without waiting: whether there was any.
-/// A closed connection reads as nothing, which the next `read_request` finds out.
-priv fn mcp.read_now(fd: i32, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let r = try std.sys.Net.recv_upto(f, mut buf, 64 * 1024)
-    let _ = std.os.into_raw(move f)
-    r is .Ok(n) && n > 0
-}
-
-/// Reads one request from `fd` into `buf`, keeping any bytes past it. `None` when the peer
-/// closed, went idle, or sent a request this transport refuses (after answering it).
-priv fn mcp.read_request(config: mcp.HttpConfig, fd: i32, mut buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let deadline = std.sys.Clock.now() + (if config.request_ms < config.idle_ms { config.request_ms } else { config.idle_ms }) * 1_000_000
-    let scan: u64 = 0
-    let end = loop {
-        if (try http.scan_head(buf.view_of(), mut scan)) is .Ok(e) { break e }
-        if buf.len() > 16 * 1024 { mcp.write_plain(fd, 431, "request head too large", ""); return .None }
-        if !mcp.read_more(fd, mut buf, deadline) { return .None }
-    }
-    let head = http.parse_head(buf.view_of(), end) catch {
-        http.Rejected { status, .. } => {
-            mcp.write_plain(fd, status, "bad request", "")
-            return .None
-        },
-    }
-    if head.chunked { mcp.write_plain(fd, 411, "a Content-Length is required", ""); return .None }
-    if head.content_length > config.max_body { mcp.write_plain(fd, 413, "request body too large", ""); return .None }
-    let total = end + head.content_length
-    while buf.len() < total {
-        if !mcp.read_more(fd, mut buf, deadline) { return .None }
-    }
-    let rx = buf.view_of()
+priv fn mcp.request_of(req: http.Request) -> HttpRequest {
+    let rx = req.rx.view_of()
+    let head = req.head()
+    let headers = mcp.header_lines(mcp.span_text(rx, head.headers))
     let target = mcp.span_text(rx, head.target)
     let q = (try target.find("?")).ok() ?? target.len()
-    let req = HttpRequest {
+    HttpRequest {
         method: head.method,
         path: target[0..q].clone(),
         query: if q < target.len() { target[q + 1..target.len()].clone() } else { "" },
-        host: mcp.header_text(rx, head, "host"),
-        origin: mcp.header_text(rx, head, "origin"),
-        accept: mcp.header_text(rx, head, "accept"),
-        content_type: mcp.header_text(rx, head, "content-type"),
-        session: mcp.header_text(rx, head, "mcp-session-id"),
-        protocol: mcp.header_text(rx, head, "mcp-protocol-version"),
-        last_event_id: mcp.header_text(rx, head, "last-event-id"),
-        keep_alive: head.keep_alive,
-        body: std.text.from_utf8_lossy(rx[end..total]),
-        headers: mcp.all_headers(std.text.from_utf8_lossy(rx[0..end])),
-    }
-    let rest: Vec<u8> = rx[total..rx.len()].to_vec()
-    buf.clear()
-    buf.push_bytes(rest.view_of())
-    .Some(req)
-}
-
-/// Reads what's available on `fd` into `buf`, waiting until `deadline`. `false` at end of input,
-/// on an error, at the deadline, or when the scope is cancelled.
-priv fn mcp.read_more(fd: i32, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    loop {
-        if std.tasks.scope_cancelled() { return false }
-        let f = std.os.from_raw(fd)
-        let r = try std.sys.Net.recv_upto(f, mut buf, 64 * 1024)
-        let _ = std.os.into_raw(move f)
-        match r {
-            .Ok(n) => return n > 0,
-            .Err(e) => {
-                if !(e.kind is std.sys.IoKind.WouldBlock) { return false }
-            },
-        }
-        let now = std.sys.Clock.now()
-        if now >= deadline { return false }
-        let left_ms = (deadline - now) / 1_000_000
-        let _ = mcp.wait_readable(fd, std.num.min(left_ms + 1, 1000))
+        host: mcp.header_in(headers, "host"),
+        origin: mcp.header_in(headers, "origin"),
+        accept: mcp.header_in(headers, "accept"),
+        content_type: mcp.header_in(headers, "content-type"),
+        session: mcp.header_in(headers, "mcp-session-id"),
+        protocol: mcp.header_in(headers, "mcp-protocol-version"),
+        last_event_id: mcp.header_in(headers, "last-event-id"),
+        body: std.text.from_utf8_lossy(req.body_bytes()),
+        headers,
     }
 }
 
-/// The header lines of a request head, as `(lower-case name, trimmed value)`.
-priv fn mcp.all_headers(head: str) -> Vec<(str, str)> {
+/// The value of header `name` (lower case) in `headers`, or `""`.
+priv fn mcp.header_in(headers: Vec<(str, str)>, name: str) -> str {
+    for (n, v) in headers {
+        if n == name { return v.clone() }
+    }
+    ""
+}
+
+/// The header lines of a head, as `(lower-case name, trimmed value)`.
+priv fn mcp.header_lines(block: str) -> Vec<(str, str)> {
     let out: Vec<(str, str)> = []
-    let first = true
-    for line in head.split("\r\n") {
-        if first {
-            first = false
-            continue
-        }
+    for line in block.split("\r\n") {
         let colon = (try line.find(":")).ok() ?? continue
         out.push((line[0..colon].trim().lower(), line[colon + 1..line.len()].trim()))
     }
@@ -524,50 +620,75 @@ priv fn mcp.span_text(rx: [u8], s: std.bytes.Span) -> str {
     std.text.from_utf8_lossy(rx[off..off + s.len.to_u64()])
 }
 
-priv fn mcp.header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
-    let found = try http.header(rx, head, name)
-    match found {
-        .Ok(span) => mcp.span_text(rx, span),
-        .Err(_) => "",
+/// A complete response. `content_type` of `""` sends no `Content-Type`.
+priv fn mcp.respond_with(status: u16, content_type: str, body: str, headers: str) -> http.Outcome {
+    http.Outcome.Reply(http.Response { status, content_type: content_type.clone(), headers: headers.clone(), body: http.Body.Text(body.clone()) })
+}
+
+priv fn mcp.respond_plain(status: u16, text: str, headers: str) -> http.Outcome {
+    mcp.respond_with(status, if text.is_empty() { "" } else { "text/plain; charset=utf-8" }, text, headers)
+}
+
+/// An HTTP error whose body is a JSON-RPC error response without an id.
+priv fn mcp.respond_rpc_error(status: u16, e: mcp.RpcError, headers: str) -> http.Outcome {
+    mcp.respond_with(status, "application/json", mcp.error_response("null", e), headers)
+}
+
+/// An SSE response sent from `stream`'s outbox.
+priv fn mcp.respond_stream(stream: u64) -> http.Outcome {
+    let head = http.ResponseHead.ok()
+    head = (try head.clone().with_header("Content-Type", "text/event-stream")).ok() ?? head
+    head = (try head.clone().with_header("Cache-Control", "no-cache")).ok() ?? head
+    head = (try head.clone().with_header("X-Accel-Buffering", "no")).ok() ?? head
+    http.Outcome.Pull { head, flight: http.FlightId.new(stream) }
+}
+
+/// The worker pool's side, wrapping the program's `http.WorkerHandler`: MCP's requests, and
+/// the program's `BodyPlan.Worker` routes.
+priv layer McpWorker(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, shard: u64): http.WorkerHandler needs { http.WorkerHandler, mcp.Features, mcp.TokenVerifier, std.sys.Clock, std.sys.Random } {
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        if !mcp.is_mcp_request(config, req) { return http.WorkerHandler.handle(meta, mut req, body) }
+        let r = mcp.request_of(req)
+        let w = Wiring { server: server.clone(), config: config.clone(), auth: auth.clone(), conn: mcp.conn_key(shard, meta.conn_id) }
+        mcp.respond(w, jobs, table, r)
     }
 }
 
-/// Answers `req`. Answers whether the connection may serve another request.
-priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    let exchange = mcp.HttpExchange { method: mcp.method_name(req.method), path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
-    mcp.HttpRoutes.observe(exchange)
-    if auth is .Some(a) && req.method is .Get && is_metadata_path(a, req.path) {
-        mcp.write_response(fd, 200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
-        return req.keep_alive
+/// What a worker serves a request with.
+priv struct Wiring {
+    server: mcp.Server
+    config: mcp.HttpConfig
+    auth: Option<mcp.AuthConfig>
+    /// The connection's id, for `ConnTable`.
+    conn: u64
+}
+
+/// Records what the connection's exchange is.
+priv fn mcp.track(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64, stream: u64, kind: ConnKind) {
+    std.sync.Shared.with_mutex(table) { mut t => t.conns.insert(conn, (stream, kind)) }
+}
+
+priv fn mcp.untrack(table: std.sync.Shared<std.sync.Mutex<ConnTable>>, conn: u64) {
+    std.sync.Shared.with_mutex(table) { mut t => let _ = t.conns.remove(conn) }
+}
+
+/// Answers `req`.
+priv fn mcp.respond(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcp.Features, mcp.TokenVerifier } {
+    let config = w.config
+    if w.auth is .Some(a) && req.method is .Get | .Head && is_metadata_path(a, req.path) {
+        return mcp.respond_with(200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
     }
-    // A GET that can't take an event stream isn't an MCP client's (a client MUST accept
-    // `text/event-stream`): a browser's, which the program may answer with a page.
-    if req.path == config.path && req.method is .Get && !req.accept.contains("text/event-stream") {
-        if mcp.HttpRoutes.route(exchange) is .Some(r) {
-            mcp.write_response(fd, r.status, r.content_type, r.body, r.headers)
-            return req.keep_alive
-        }
-    }
-    if req.path != config.path {
-        match mcp.HttpRoutes.route(exchange) {
-            .Some(r) => mcp.write_response(fd, r.status, r.content_type, r.body, r.headers),
-            .None => mcp.write_plain(fd, 404, "not found", ""),
-        }
-        return req.keep_alive
-    }
+    if req.path != config.path { return mcp.respond_plain(404, "not found", "") }
     if !mcp.host_allowed(config, mcp.host_of_authority(req.host)) {
-        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Host not allowed" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Host not allowed" }, "")
     }
     if !req.origin.is_empty() && !mcp.host_allowed(config, mcp.host_of_origin(req.origin)) {
-        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Origin not allowed" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Origin not allowed" }, "")
     }
     if !(req.method is .Post) && !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
-        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
     }
-    let principal = match auth {
+    let principal = match w.auth {
         .Some(a) => {
             let checked = try mcp.authorize(a, mcp.header_of(req, "authorization") ?? "")
             match checked {
@@ -575,8 +696,7 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp
                 .Err(e) => {
                     let status = mcp.auth_status(e)
                     let code = if status == 403 { mcp.FORBIDDEN } else { mcp.UNAUTHORIZED }
-                    mcp.write_rpc_error(fd, status, mcp.RpcError { code, message: std.text.show(e) }, "WWW-Authenticate: ${mcp.auth_challenge(a, e)}\r\n")
-                    return req.keep_alive
+                    return mcp.respond_rpc_error(status, mcp.RpcError { code, message: std.text.show(e) }, "WWW-Authenticate: ${mcp.auth_challenge(a, e)}\r\n")
                 },
             }
         },
@@ -584,53 +704,39 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp
     }
     // A session belongs to the principal that created it.
     if !principal.is_empty() && !req.session.is_empty() && !same_principal(mcp.Sessions.principal(req.session, 0), principal) {
-        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.FORBIDDEN, message: "the session belongs to another principal" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(403, mcp.RpcError { code: mcp.FORBIDDEN, message: "the session belongs to another principal" }, "")
     }
     match req.method {
-        .Post => mcp.respond_post(server, config, fd, req, principal),
-        .Get => {
-            mcp.respond_get(config, fd, req)
-            false
-        },
+        .Post => mcp.respond_post(w, jobs, table, req, principal),
+        .Get => mcp.respond_get(w, table, req),
         .Delete => {
             if req.session.is_empty() {
-                mcp.write_plain(fd, 400, "MCP-Session-Id required", "")
+                mcp.respond_plain(400, "MCP-Session-Id required", "")
             } else if mcp.Sessions.close(req.session) {
-                mcp.write_plain(fd, 200, "", "")
+                mcp.respond_plain(200, "", "")
             } else {
-                mcp.write_plain(fd, 404, "unknown session", "")
+                mcp.respond_plain(404, "unknown session", "")
             }
-            req.keep_alive
         },
-        _ => {
-            mcp.write_plain(fd, 405, "method not allowed", "Allow: GET, POST, DELETE\r\n")
-            req.keep_alive
-        },
+        _ => mcp.respond_plain(405, "method not allowed", "Allow: GET, POST, DELETE\r\n"),
     }
 }
 
-priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, principal: str) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.respond_post(w: Wiring, jobs: std.sync.Sink<Job>, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest, principal: str) -> http.Outcome needs { mcp.Features } {
+    let server = w.server
+    let config = w.config
     if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
-        mcp.write_rpc_error(fd, 406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
     }
     if !req.content_type.starts_with("application/json") {
-        mcp.write_rpc_error(fd, 415, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Content-Type must be application/json" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(415, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Content-Type must be application/json" }, "")
     }
     let msg = mcp.parse(req.body) catch {
-        e => {
-            mcp.write_rpc_error(fd, 400, e, "")
-            return req.keep_alive
-        },
+        e => return mcp.respond_rpc_error(400, e, ""),
     }
-    if mcp.is_modern(msg, req.protocol) {
-        return respond_modern(server, config, fd, req, msg, principal)
-    }
+    if mcp.is_modern(msg, req.protocol) { return respond_modern(w, jobs, table, req, msg, principal) }
     if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
-        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
     }
     if msg.kind is .Request && msg.method == "initialize" {
         let session = mcp.new_session_id()
@@ -638,37 +744,29 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
         if !principal.is_empty() { mcp.Sessions.set_principal(session, 0, principal) }
         mcp.Sessions.set_agent(session, "", mcp.header_of(req, "user-agent") ?? "")
         let reply = mcp.handle(server, session, 0, msg)
-        mcp.write_response(fd, 200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
-        return req.keep_alive
+        return mcp.respond_with(200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
     }
     if req.session.is_empty() {
-        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "MCP-Session-Id required" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "MCP-Session-Id required" }, "")
     }
     if !mcp.Sessions.exists(req.session) {
-        mcp.write_rpc_error(fd, 404, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unknown session" }, "")
-        return req.keep_alive
+        return mcp.respond_rpc_error(404, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unknown session" }, "")
     }
     if !(msg.kind is .Request) {
         let _ = mcp.handle(server, req.session, 0, msg)
-        mcp.write_response(fd, 202, "", "", "")
-        return req.keep_alive
+        return mcp.respond_with(202, "", "", "")
     }
     if !mcp.streams_messages(msg.method) {
         let reply = mcp.handle(server, req.session, 0, msg)
-        mcp.write_response(fd, 200, "application/json", reply, "")
-        return req.keep_alive
+        return mcp.respond_with(200, "application/json", reply, "")
     }
-    // An SSE stream: prime it, let the handler send what it needs to, then send the response.
-    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
-    let stream = mcp.Sessions.open_stream(req.session, .Sse(fd))
-    mcp.write_raw(fd, "id: ${mcp.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
-    let reply = mcp.handle(server, req.session, stream, msg)
-    let _ = mcp.Sessions.emit(stream, reply)
-    mcp.Sessions.finish(stream)
-    // Delivered unless the handler detached the connection: then a reconnect collects it.
-    if mcp.Sessions.backlog(stream, 0).known && mcp.stream_attached(stream) { mcp.Sessions.drop_stream(stream) }
-    false
+    // An SSE stream: prime it, and let a runner run the handler, which sends what it needs to,
+    // then the response.
+    let stream = mcp.Sessions.open_stream(req.session, .Sse)
+    let _ = mcp.Sessions.send_raw(stream, "id: ${mcp.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
+    mcp.track(table, w.conn, stream, .Legacy)
+    let _ = jobs.send(Job.Legacy { server: server.clone(), session: req.session.clone(), stream, msg: msg.clone() })
+    mcp.respond_stream(stream)
 }
 
 /// Whether a request's handler may send the client messages before its response.
@@ -676,84 +774,34 @@ priv fn mcp.streams_messages(method: str) -> bool {
     method == "tools/call" || method == "prompts/get" || method == "resources/read"
 }
 
-/// Whether `stream` still writes to a connection. A detached stream keeps its messages.
-priv fn mcp.stream_attached(stream: u64) -> bool needs { mcp.Sessions } {
-    // A detached stream's sink is gone; emitting a probe would add a message, so ask the log:
-    // the transport marks detachment only through `Sessions.detach`, which handlers call.
-    !mcp.Sessions.is_detached(stream)
-}
-
-priv fn mcp.respond_get(config: mcp.HttpConfig, fd: i32, req: HttpRequest) needs { mcp.Sessions, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mcp.respond_get(w: Wiring, table: std.sync.Shared<std.sync.Mutex<ConnTable>>, req: HttpRequest) -> http.Outcome needs { mcp.Sessions } {
     if !req.accept.contains("text/event-stream") {
-        mcp.write_plain(fd, 406, "Accept must list text/event-stream", "")
-        return
+        return mcp.respond_plain(406, "Accept must list text/event-stream", "")
     }
     if req.session.is_empty() {
-        mcp.write_plain(fd, 400, "MCP-Session-Id required", "")
-        return
+        return mcp.respond_plain(400, "MCP-Session-Id required", "")
     }
     if !mcp.Sessions.exists(req.session) {
-        mcp.write_plain(fd, 404, "unknown session", "")
-        return
+        return mcp.respond_plain(404, "unknown session", "")
     }
     if !req.last_event_id.is_empty() {
-        mcp.resume(fd, req)
-        return
+        // Replays a stream from `Last-Event-ID`, then follows it until it finishes.
+        let .Some((stream, seq)) = mcp.parse_event_id(req.last_event_id) else {
+            return mcp.respond_plain(400, "malformed Last-Event-ID", "")
+        }
+        if !mcp.Sessions.backlog(stream, seq).known || mcp.Sessions.session_of(stream) != req.session {
+            return mcp.respond_plain(404, "unknown stream", "")
+        }
+        let _ = mcp.Sessions.resume(stream, seq)
+        mcp.track(table, w.conn, stream, .Legacy)
+        return mcp.respond_stream(stream)
     }
-    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
-    let stream = mcp.Sessions.open_stream(req.session, .Sse(fd))
+    let stream = mcp.Sessions.open_stream(req.session, .Sse)
     mcp.Sessions.set_standalone(req.session, stream)
-    mcp.write_raw(fd, "id: ${mcp.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
-    let last_ping = std.sys.Clock.now()
-    loop {
-        if std.tasks.scope_cancelled() || !mcp.Sessions.exists(req.session) || mcp.peer_closed(fd) { break }
-        if std.sys.Clock.now() - last_ping > 15_000_000_000 {
-            if !mcp.write_raw(fd, ": ping\n\n") { break }
-            last_ping = std.sys.Clock.now()
-        }
-        let _ = mcp.wait_readable(fd, 250)
-    }
-    if mcp.Sessions.standalone(req.session) == stream { mcp.Sessions.set_standalone(req.session, 0) }
-    mcp.Sessions.drop_stream(stream)
-}
-
-/// Replays a stream from `Last-Event-ID` and follows it until it finishes.
-priv fn mcp.resume(fd: i32, req: HttpRequest) needs { mcp.Sessions, std.sys.Net, std.sys.Clock } {
-    let .Some((stream, seq)) = mcp.parse_event_id(req.last_event_id) else {
-        mcp.write_plain(fd, 400, "malformed Last-Event-ID", "")
-        return
-    }
-    if !mcp.Sessions.backlog(stream, seq).known || mcp.Sessions.session_of(stream) != req.session {
-        mcp.write_plain(fd, 404, "unknown stream", "")
-        return
-    }
-    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
-    let cursor = seq
-    loop {
-        let b = mcp.Sessions.backlog(stream, cursor)
-        for (n, data) in b.events {
-            if !mcp.write_raw(fd, mcp.sse_event(mcp.event_id(stream, n), data)) { return }
-            cursor = n
-        }
-        if b.done || !b.known {
-            mcp.Sessions.drop_stream(stream)
-            return
-        }
-        if std.tasks.scope_cancelled() || mcp.peer_closed(fd) { return }
-        std.sys.Clock.sleep(std.time.millis(10))
-    }
-}
-
-/// Whether the peer has closed its end of `fd` (a readable socket with nothing to read).
-priv fn mcp.peer_closed(fd: i32) -> bool needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let probe = std.bytes.Bytes.new()
-    let r = try std.sys.Net.recv_upto(f, mut probe, 1)
-    let _ = std.os.into_raw(move f)
-    match r {
-        .Ok(n) => n == 0,
-        .Err(e) => !(e.kind is std.sys.IoKind.WouldBlock),
-    }
+    let _ = mcp.Sessions.send_raw(stream, "id: ${mcp.event_id(stream, 0)}\nretry: ${w.config.retry_ms}\ndata: \n\n")
+    mcp.Sessions.set_ping(stream, ": ping\n\n", 15_000)
+    mcp.track(table, w.conn, stream, .Standalone)
+    mcp.respond_stream(stream)
 }
 
 /// `host` (from `Host` or an origin, without port) is one the config allows.
@@ -809,35 +857,6 @@ priv fn mcp.reason(status: u16) -> str {
         503 => "Service Unavailable",
         _ => "Error",
     }
-}
-
-priv fn mcp.write_raw(fd: i32, text: str) -> bool needs { std.sys.Net } {
-    let f = std.os.from_raw(fd)
-    let ok = (try std.sys.Net.send(f, std.bytes.of_str(text).view_of())).is_ok()
-    let _ = std.os.into_raw(move f)
-    ok
-}
-
-priv fn mcp.write_head(fd: i32, status: u16, headers: str) needs { std.sys.Net } {
-    let _ = mcp.write_raw(fd, "HTTP/1.1 ${status} ${mcp.reason(status)}\r\n${headers}\r\n")
-}
-
-/// A complete response. `content_type` of `""` sends no `Content-Type`.
-priv fn mcp.write_response(fd: i32, status: u16, content_type: str, body: str, headers: str) needs { std.sys.Net } {
-    let head = "HTTP/1.1 ${status} ${mcp.reason(status)}\r\n"
-    if !content_type.is_empty() { head.push("Content-Type: ${content_type}\r\n") }
-    head.push("Content-Length: ${body.len()}\r\n${headers}\r\n")
-    head.push(body)
-    let _ = mcp.write_raw(fd, head)
-}
-
-priv fn mcp.write_plain(fd: i32, status: u16, text: str, headers: str) needs { std.sys.Net } {
-    mcp.write_response(fd, status, if text.is_empty() { "" } else { "text/plain; charset=utf-8" }, text, headers)
-}
-
-/// An HTTP error whose body is a JSON-RPC error response without an id.
-priv fn mcp.write_rpc_error(fd: i32, status: u16, e: mcp.RpcError, headers: str) needs { std.sys.Net } {
-    mcp.write_response(fd, status, "application/json", mcp.error_response("null", e), headers)
 }
 
 /// The method's name on the wire.

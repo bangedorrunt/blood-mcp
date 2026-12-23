@@ -149,11 +149,11 @@ let listener = mcp.listen_local(3000)?
 mcp.serve_http(server, mcp.HttpConfig {}, listener)
 ```
 
-`serve_http` runs until its task scope is cancelled. It serves `config.workers` requests at a
-time (default 16), and each open SSE stream holds a worker. Idle keep-alive connections hold
-none: they wait together in one poller, up to `max_connections`, until a request arrives or
-`idle_ms` passes. Notifications and client responses
-get `202 Accepted`. Otherwise, on 2025-11-25:
+`serve_http` runs until its task scope is cancelled. `config.reactors` threads (pkg/http's
+reactors, default 1) hold the connections, up to `max_connections`, and write the responses.
+Each takes new connections from the listener and has its own share of the `config.workers`
+workers (default 16) that run handlers. An open SSE stream holds no worker once its handler has
+returned. Notifications and client responses get `202 Accepted`. Otherwise, on 2025-11-25:
 
 - A `tools/call`, `prompts/get` or `resources/read` gets an SSE stream. The stream starts with
   a priming event (an id and a `retry`), carries the handler's messages, and ends with the
@@ -177,23 +177,69 @@ On 2026-07-28:
 | `HttpConfig` field | Default | Meaning |
 |---|---|---|
 | `path` | `"/mcp"` | The MCP endpoint. |
-| `workers` | `16` | Requests served at once, open SSE streams included. |
+| `workers` | `16` | Handlers running at once. Streams whose handler returned (standalone `GET`, `subscriptions/listen`, `events/stream`, resumed streams) don't count. |
 | `allowed_hosts` | `[]` | Hosts the `Host` and `Origin` headers may name. Empty allows only `localhost`, `127.0.0.1` and `[::1]`; `"*"` allows any, for a public server. |
 | `idle_ms` | `30000` | How long an idle keep-alive connection stays open. |
-| `request_ms` | `10000` | How long a request may take to arrive once it has begun. |
+| `request_ms` | `10000` | The longest pause between a request's bytes once it has begun to arrive. The whole request must arrive within `idle_ms`. |
+| `reactors` | `1` | Threads that hold connections and write responses, each with its share of `workers` and `max_connections`. |
 | `max_connections` | `4096` | Connections open at once, idle ones included. Past it, new connections wait in the listen backlog. |
 | `max_body` | 4 MiB | The largest request body. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |
+| `on_tie` | `.Mcp` | Who answers a `GET` of `path` that the site has a route for too, when its `Accept` ranks `text/event-stream` as high as anything else (see [Mounting](#mounting-in-a-sites-own-routes)). |
 
 `listen_local` binds `127.0.0.1` only. A request whose `Host` or `Origin` names a host not in
 `allowed_hosts` gets `403`, which protects a local server from DNS rebinding.
 
-A server that's part of a larger site serves with `mcp.serve_http_with(server, config, auth,
-listener)` and an `mcp.HttpRoutes` layer: `route` answers each request to another path than
-`config.path` (`None` is a `404`), and `observe` sees every request as it arrives, for
-logging. `config.path` may be `"/"`. A `GET` of `config.path` that doesn't accept
-`text/event-stream` goes to `route` too, so a browser can be shown a page about the server;
-`None` there gives MCP's `406`.
+### Mounting in a site's own routes
+
+A server that's part of a larger site writes its routes with pkg/http, typically as a
+`@derive(http.Api)` service, and serves with `mcp.serve_http_with(server, config, auth,
+listener)`. MCP's routes are added to the site's `http.Exchange`. pkg/http's `Exchange`
+belongs to one reactor thread, so the site provides it in an `mcp.Routes` layer, whose `serve`
+runs on each reactor and calls `mcp.serve_reactor(r)`:
+
+```blood
+@derive(http.Api)
+pub service readme.Site {
+    @http.get(path: "/health")
+    fn health() -> str
+
+    @http.get(path: "/")
+    fn home() -> http.Response
+}
+
+priv layer SiteLive: readme.Site {
+    fn health() -> str { "ok" }
+    fn home() -> http.Response {
+        http.Response { status: 200u16, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text("<h1>A server</h1>") }
+    }
+}
+
+priv layer SiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { SiteLive, readme.Site.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+provide { SiteRoutes } {
+    mcp.serve_http_with(server, mcp.HttpConfig { path: "/", reactors: 2 }, .None, listener)
+}
+```
+
+- MCP takes `POST`, `GET` and `DELETE` on `config.path` (and with `auth`, the Protected
+  Resource Metadata paths). Every other request is the site's.
+- `config.path` may be a path the site has a `GET` or `DELETE` route on, such as `/` with a page
+  about the server. Then the two share it. A `GET` is MCP's when its `Accept` names
+  `text/event-stream` and ranks it at least as high as anything else it lists (`q` values
+  count; `config.on_tie`, `.Mcp` by default, settles a tie). So a browser's
+  `text/html,*/*;q=0.8` gets the page, and an MCP client's `text/event-stream` gets the stream.
+  A `DELETE` is MCP's when it has an `Mcp-Session-Id`. A shared route keeps the site's body plan.
+- A site route on MCP's `POST` is a `RouteConflict`, and `serve_http_with` returns at once.
+- The site's `check_head` sees every request, MCP's included, so an `Exchange` wrapper
+  (`layer Log: http.Exchange needs { http.Exchange } { ... .. }`) can log or refuse them.
+- MCP's `GET` and `DELETE` are answered on the reactor thread (on a worker with `auth`, since
+  checking a token may block), and so are the site's routes unless they ask for
+  `body_plan: .Worker`. Those run on the `http.WorkerHandler` provided.
 
 ## While a request runs
 
@@ -431,7 +477,7 @@ The server declares the extension in `server/discover` and serves `events/list`,
 - **Push** checks every `check_ms`, sooner while the batch says `has_more`. The stream starts
   with `notifications/events/active`, sends a heartbeat with the current cursor every
   `Server.event_heartbeat_ms` (30 s; the client may ask for 1 s to 5 min), and ends when the
-  client closes it. Each push stream holds an HTTP worker while it's open.
+  client closes it. A push stream holds a worker only while a check runs.
 - **Failures:** `mcp.EventError` is `InvalidParams` (`-32602`), `NotFound` (`-32023`),
   `Forbidden` (`-32024`), `ResourceExhausted` (`-32025`), `Unsupported` (`-32026`), and two that
   may pass: `Upstream` (`-32603`) and `Failed { code, ... }`. On a poll each is a JSON-RPC
@@ -690,12 +736,12 @@ write to standard output; log to standard error.
 
 ### SSE streams
 
-- **Every open stream holds a worker.** A `tools/call`, `prompts/get` or `resources/read`
-  holds its connection's worker until the handler returns. So does a standalone `GET` stream
-  or a `subscriptions/listen` stream for as long as the client keeps it open, and a resumed
-  stream until it ends. With the default
-  `workers: 16`, 16 slow tool calls or open `GET` streams leave other requests waiting for a
-  worker. Raise `HttpConfig.workers` for servers with long calls or many listening clients.
+- **Every running handler holds a worker.** A `tools/call`, `prompts/get` or
+  `resources/read` holds a worker until its handler returns, and so does an Events `check`
+  while it runs. With the default `workers: 16`, 16 slow tool calls leave other requests
+  waiting. Raise `HttpConfig.workers` for servers with long calls. Open streams with no
+  handler running (standalone `GET`, `subscriptions/listen`, `events/stream`, resumed
+  streams) hold no worker.
 - **Stream messages stay in memory.**
   - A request's stream keeps its messages until they're delivered. If the connection dropped
     (or the handler called `mcp.close_connection`), they wait for a client to resume with

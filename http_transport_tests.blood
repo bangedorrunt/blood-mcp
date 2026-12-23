@@ -28,9 +28,28 @@ priv fn exchange_raw(port: u16, request: str) -> Exchanged needs { std.sys.Net }
     let text = std.text.from_utf8_lossy(out.view_of())
     let split = (try text.find("\r\n\r\n")).ok() ?? text.len()
     let head = text[0..split].clone()
-    let body = if split + 4 <= text.len() { text[split + 4..text.len()].clone() } else { "" }
+    let raw = if split + 4 <= text.len() { text[split + 4..text.len()].clone() } else { "" }
+    let body = if head.lower().contains("transfer-encoding: chunked") { dechunk(raw) } else { raw }
     let status = std.num.parse_u64(head[9..12]) ?? 0
     Exchanged { status: status.to_u16(), head, body }
+}
+
+/// A chunked body's content (RFC 9112 §7.1), up to the last chunk or what arrived.
+priv fn dechunk(raw: str) -> str {
+    let out = ""
+    let at: u64 = 0
+    loop {
+        let rest = raw[at..raw.len()]
+        let eol = (try rest.find("\r\n")).ok() ?? break out
+        let size_text = rest[0..eol]
+        let semi = (try size_text.find(";")).ok() ?? size_text.len()
+        let size = (try std.num.parse_u64_radix(size_text[0..semi].trim(), 16)).ok() ?? break out
+        if size == 0 { break out }
+        let start = at + eol + 2
+        if start + size > raw.len() { break out }
+        out.push(raw[start..start + size])
+        at = start + size + 2
+    }
 }
 
 priv fn post(port: u16, headers: str, body: str) -> Exchanged needs { std.sys.Net } {
@@ -194,17 +213,37 @@ test "http: on 2026-07-28 closing the connection cancels the request" {
     }
 }
 
-priv layer HealthRoutes: mcp.HttpRoutes {
-    fn observe(_req: mcp.HttpExchange) {}
-    fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply> {
-        if req.method == "GET" && req.path == "/health" { return .Some(mcp.HttpReply { body: "{\"status\":\"ok\",\"q\":${std.json.encode(req.query)},\"ua\":${std.json.encode(req.header("user-agent"))}}" }) }
-        if req.method == "GET" && req.path == "/" && req.header("accept").contains("text/html") { return .Some(mcp.HttpReply { content_type: "text/html; charset=utf-8", body: "<h1>about</h1>" }) }
-        .None
+/// A program's own routes: `/health`, and a page at `/` for a browser.
+@derive(http.Api)
+pub service TestSite {
+    @http.get(path: "/health")
+    @http.query_params(x: "x")
+    @http.headers(ua: "User-Agent")
+    fn health(x: Option<str>, ua: Option<str>) -> http.Response
+
+    @http.get(path: "/")
+    fn about() -> http.Response
+}
+
+priv layer TestSiteLive: TestSite {
+    fn health(x: Option<str>, ua: Option<str>) -> http.Response {
+        let body = "{\"status\":\"ok\",\"x\":${std.json.encode(x ?? "")},\"ua\":${std.json.encode(ua ?? "")}}"
+        http.Response { status: 200u16, content_type: "application/json", headers: "", body: http.Body.Text(body) }
+    }
+    fn about() -> http.Response {
+        http.Response { status: 200u16, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text("<h1>about</h1>") }
+    }
+}
+
+/// The site's routes on each reactor.
+priv layer TestSiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
     }
 }
 
 test "http: other paths go to the program's routes, and the MCP endpoint can be the root" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, TestSiteRoutes } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -220,15 +259,15 @@ test "http: other paths go to the program's routes, and the MCP endpoint can be 
             (h, m, r, page, plain, sse)
         }
         assert health.status == 200
-        assert health.body == "{\"status\":\"ok\",\"q\":\"x=1\",\"ua\":\"probe/1\"}"
+        assert health.body == "{\"status\":\"ok\",\"x\":\"1\",\"ua\":\"probe/1\"}"
         assert missing.status == 404
         assert root.status == 200
         assert root.body.contains("\"protocolVersion\":\"2025-11-25\"")
-        // A browser's GET of the endpoint gets the program's page; one the routes don't answer
-        // gets MCP's 406; a client's (accepting an event stream) is MCP's, here without a session.
+        // MCP shares `GET /` with the program's page: a browser's GET, and any that doesn't list
+        // `text/event-stream` first, is the program's; a client's is MCP's, here without a session.
         assert page.status == 200
         assert page.body == "<h1>about</h1>"
-        assert plain.status == 406
+        assert plain.status == 200
         assert sse.status == 400
         assert host_allowed(mcp.HttpConfig { allowed_hosts: ["*"] }, "rss2mcp.example.dev")
         assert !host_allowed(mcp.HttpConfig { allowed_hosts: ["a.example"] }, "b.example")
@@ -273,7 +312,7 @@ priv fn keep_alive_get(raw: i32, path: str) -> u16 needs { std.sys.Net, std.sys.
 }
 
 test "http: idle keep-alive connections hold no worker, stay usable, and close when idle too long" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, TestSiteRoutes } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -311,7 +350,7 @@ test "http: idle keep-alive connections hold no worker, stay usable, and close w
 }
 
 test "http: past max_connections a new connection waits for one to close" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, TestSiteRoutes } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -340,7 +379,7 @@ test "http: past max_connections a new connection waits for one to close" {
 }
 
 test "http: more than 64 workers all run: 90 open streams leave a request a worker" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, TestSiteRoutes } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -371,5 +410,81 @@ test "http: more than 64 workers all run: 90 open streams leave a request a work
         assert opened == 90
         assert answer == 200
         assert ms < 2_000
+    }
+}
+
+test "http: a shared GET is MCP's when Accept ranks text/event-stream, named, highest" {
+    assert mcp.prefers_stream("text/event-stream", .Mcp)
+    assert mcp.prefers_stream("text/event-stream", .Program)
+    // A browser, and curl: no stream asked for.
+    assert !mcp.prefers_stream("text/html,application/xhtml+xml,*/*;q=0.8", .Mcp)
+    assert !mcp.prefers_stream("*/*", .Mcp)
+    assert !mcp.prefers_stream("", .Mcp)
+    // Ranked equal: the tie setting decides.
+    assert mcp.prefers_stream("application/json, text/event-stream", .Mcp)
+    assert !mcp.prefers_stream("application/json, text/event-stream", .Program)
+    assert mcp.prefers_stream("text/html;q=0.9, text/event-stream", .Program)
+    assert !mcp.prefers_stream("text/event-stream;q=0.5, text/html", .Mcp)
+    assert mcp.prefers_stream("Text/Event-Stream ; q=0.75, text/html;q=0.7", .Program)
+    // q=0 refuses it.
+    assert !mcp.prefers_stream("text/event-stream;q=0", .Mcp)
+}
+
+/// A program's `check_head` that refuses requests carrying `X-Block`.
+priv layer BlockGate: http.Exchange needs { http.Exchange } {
+    fn check_head(meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if req.header("X-Block").is_some() { return http.ExchangeHeadVerdict.Reply(http.Response.text(403u16, "blocked")) }
+        http.Exchange.check_head(meta, req)
+    }
+    ..
+}
+
+priv layer BlockedSiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { TestSiteLive, TestSite.App, http.Exchange.FromApp, BlockGate, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+test "http: the program's check_head sees MCP's requests too" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, BlockedSiteRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (blocked, passed) = scope {
+            let server = fork { mcp.serve_http_with(mcp.conformance.server(), mcp.HttpConfig { workers: 2 }, .None, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let b = exchange(port, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nX-Block: 1\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
+            let p = exchange(port, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
+            (b, p)
+        }
+        assert blocked.status == 403
+        assert passed.status == 200
+    }
+}
+
+/// A program that claims MCP's `POST`.
+@derive(http.Api)
+pub service TestClash {
+    @http.post(path: "/mcp")
+    fn post() -> str
+}
+
+priv layer TestClashLive: TestClash {
+    fn post() -> str { "mine" }
+}
+
+priv layer ClashRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { TestClashLive, TestClash.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+test "http: a program route on MCP's POST ends serving at once" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, ClashRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let start = std.sys.Clock.now()
+        mcp.serve_http_with(mcp.conformance.server(), mcp.HttpConfig {}, .None, listener)
+        assert std.sys.Clock.now() - start < 5_000_000_000
     }
 }

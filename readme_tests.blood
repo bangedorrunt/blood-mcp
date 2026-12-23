@@ -385,3 +385,63 @@ test "readme: an event type read with a check function, followed by the client" 
         assert (std.num.parse_u64(ticks[1]) ?? 0) == (std.num.parse_u64(ticks[0]) ?? 0) + 1
     }
 }
+
+@derive(http.Api)
+pub service readme.Site {
+    @http.get(path: "/health")
+    fn health() -> str
+
+    @http.get(path: "/")
+    fn home() -> http.Response
+}
+
+priv layer SiteLive: readme.Site {
+    fn health() -> str { "ok" }
+    fn home() -> http.Response {
+        http.Response { status: 200u16, content_type: "text/html; charset=utf-8", headers: "", body: http.Body.Text("<h1>A server</h1>") }
+    }
+}
+
+/// The site's routes, on each reactor thread.
+priv layer SiteRoutes: mcp.Routes needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    fn serve(r: mcp.Reactor) {
+        provide { SiteLive, readme.Site.App, http.Exchange.FromApp, http.WorkerHandler.None } { mcp.serve_reactor(r) }
+    }
+}
+
+/// One request to `port`, closing: the whole response.
+priv fn readme_exchange(port: u16, req: str) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "readme: MCP mounted at a site's root shares GET / with its page" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.None, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let server = greeter()
+        let (health, page, stream, call) = scope {
+            let serving = fork {
+                provide { SiteRoutes } { mcp.serve_http_with(server, mcp.HttpConfig { path: "/", reactors: 2 }, .None, listener) }
+            }
+            defer std.tasks.Task.cancel(move serving)
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}"
+            (
+                readme_exchange(port, "GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")?,
+                readme_exchange(port, "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/html,*/*;q=0.8\r\nConnection: close\r\n\r\n")?,
+                readme_exchange(port, "GET / HTTP/1.1\r\nHost: localhost\r\nAccept: text/event-stream\r\nConnection: close\r\n\r\n")?,
+                readme_exchange(port, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")?,
+            )
+        }
+        assert health.ends_with("\r\n\r\nok")
+        assert page.ends_with("<h1>A server</h1>")
+        // MCP's: a stream needs a session.
+        assert stream.starts_with("HTTP/1.1 400")
+        assert call.starts_with("HTTP/1.1 400")
+    }
+}

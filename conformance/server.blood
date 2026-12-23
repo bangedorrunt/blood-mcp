@@ -11,7 +11,7 @@ pub fn conformance.server.main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys
             let listener = mcp.listen_local(port.to_u16())?
             defer std.sys.Net.close_quiet(move listener)
             std.sys.Stdio.eprintln("serving the conformance fixtures on http://localhost:${port}/mcp")
-            mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 32 }, listener)
+            mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 32, reactors: 4 }, listener)
         }
         match r {
             .Ok(_) => 0,
