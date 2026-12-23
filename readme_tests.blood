@@ -296,3 +296,11 @@ test "readme: a server that checks tokens challenges a request without one" {
 test "readme: the hand-written tool's schema comes from its args struct" {
     assert GreetArgs.json_schema() == "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"description\":\"Who to greet.\"}},\"required\":[\"name\"]}"
 }
+
+test "readme: a JWT verifier takes its keys from a key set" {
+    let source = jose.JwksSource { url: "https://auth.example.com/.well-known/jwks.json" }
+    let config = mcp.JwtConfig { issuer: "https://auth.example.com" }
+    assert source.max_age_s == 3600
+    assert config.leeway_s == 30
+    assert !config.algs.contains(.HS256)
+}

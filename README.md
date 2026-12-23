@@ -382,6 +382,14 @@ field.
 `mcp.serve_http_auth(server, config, auth, listener)` serves like `serve_http`, but every
 request needs a bearer token. Provide an `mcp.TokenVerifier`:
 
+- `mcp.TokenVerifier.Jwt(config)` checks JWT access tokens (RFC 9068) with
+  [blood-jwt](https://github.com/jamesward/blood-jwt): the signature against the issuer's keys,
+  `iss` (`config.issuer`, exactly), `exp`, `nbf` and `iat` (with `leeway_s`, 30 s), and `typ`
+  when `config.typ` is set. It takes the keys from a `jose.KeySet`, usually
+  `jose.KeySet.Remote(jose.JwksSource { url: jwks_uri })`, which caches them and picks up
+  rotated ones. RS256, PS256, ES256, ES384 and EdDSA are accepted by default; HS* never is,
+  since an issuer's published keys are public. `scope` (or an `scp` array) and `client_id` (or
+  `azp`) feed the principal.
 - `mcp.TokenVerifier.Introspection(config)` asks the authorization server about each token
   (RFC 7662), authenticating with `config.client_id` and `client_secret`. A token is accepted
   only when the answer's `active` is `true` and its `exp` hasn't passed. Each request costs a
@@ -522,9 +530,8 @@ write to standard output; log to standard error.
 ## Not yet
 
 - In authorization: a browser for interactive consent (the client takes the code from the
-  authorization server's redirect), a JWT token verifier on the server (coming with
-  blood-jwt), and the kit's extension scenarios for JWT client authentication, DPoP,
-  enterprise-managed authorization and workload identity.
+  authorization server's redirect), and the kit's extension scenarios for JWT client
+  authentication, DPoP, enterprise-managed authorization and workload identity.
 - The Events extension.
 - Pagination on the server: lists, `skills/list` and directory reads return one page.
 - Skills whose content is generated (`"resources": "dynamic"`) on the server. The client

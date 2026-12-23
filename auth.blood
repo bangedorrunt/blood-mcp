@@ -280,3 +280,78 @@ pub fn mcp.introspected_principal(v: std.json.Value, now: i64) -> mcp.Principal 
         expires_at: exp,
     }
 }
+
+/// How JWT access tokens are checked (RFC 9068), for `mcp.TokenVerifier.Jwt`.
+pub struct mcp.JwtConfig {
+    /// The `iss` every token must carry exactly.
+    pub issuer: str
+    /// The algorithms accepted. Shared-secret (HS*) algorithms aren't offered by default:
+    /// an issuer's published keys are public.
+    pub algs: Vec<jose.Alg> = [.RS256, .PS256, .ES256, .ES384, .EdDSA]
+    /// The header `typ` tokens must carry, when set: `"at+jwt"` for issuers that follow
+    /// RFC 9068. Many issuers send `"JWT"` or nothing, so it isn't required by default.
+    pub typ: str = ""
+    /// Clock skew tolerated for `exp`, `nbf` and `iat`, in seconds.
+    pub leeway_s: i64 = 30
+}
+
+/// Checks JWT access tokens against the issuer's keys, which `jose.KeySet` provides: usually
+/// `jose.KeySet.Remote(jose.JwksSource { url: <the issuer's jwks_uri> })`, which caches them
+/// and picks up rotated keys. The token's signature, `iss`, `exp`, `nbf` and `iat` are checked
+/// here, and its `aud` against `AuthConfig.resource` afterwards. Its `sub`, `client_id` (or
+/// `azp`), `scope` (or an `scp` array), `aud`, `iss` and `exp` become the principal.
+pub layer mcp.TokenVerifier.Jwt(config: mcp.JwtConfig): mcp.TokenVerifier needs { jose.KeySet, std.sys.Clock } {
+    fn verify(token: str) -> mcp.Principal fails { mcp.AuthError } {
+        let policy = jose.Policy {
+            algs: config.algs.clone(),
+            issuer: .Value(config.issuer.clone()),
+            // `aud` is checked against `AuthConfig.resource` by `mcp.authorize`, which
+            // compares resource URIs the way RFC 8707 asks.
+            audience: .Any,
+            typ: config.typ.clone(),
+            leeway_s: config.leeway_s,
+        }
+        let now = std.sys.Clock.wall().ns / 1_000_000_000
+        let verified = jose.verify_remote(token, policy, now) catch {
+            e => fail mcp.jwt_refusal(e),
+        }
+        mcp.jwt_principal(verified.claims)
+    }
+}
+
+/// Why a JWT is refused, as an `mcp.AuthError`.
+priv fn mcp.jwt_refusal(e: jose.Error) -> mcp.AuthError {
+    match e {
+        .Expired => .Expired,
+        .NotYetValid => .Invalid { detail: "the token isn't valid yet" },
+        _ => .Invalid { detail: std.text.show(e) },
+    }
+}
+
+/// The principal a verified token's claims describe.
+pub fn mcp.jwt_principal(c: std.json.Value) -> mcp.Principal {
+    let scopes: Vec<str> = ((c.get_view("scope") ?? std.json.Value.Null).as_str() ?? "").split(" ").filter { s => !s.is_empty() }
+    if scopes.is_empty() {
+        // Some issuers (Okta, Entra ID) send scopes as an `scp` array.
+        let scp = c.get_view("scp") ?? std.json.Value.Null
+        for i in 0..scp.len() {
+            if (scp.at_view(i) ?? std.json.Value.Null).as_str() is .Some(s) { scopes.push(s) }
+        }
+    }
+    let audience: Vec<str> = []
+    if c.get_view("aud") is .Some(a) {
+        if a.as_str() is .Some(s) { audience.push(s) }
+        for i in 0..a.len() {
+            if (a.at_view(i) ?? std.json.Value.Null).as_str() is .Some(s) { audience.push(s) }
+        }
+    }
+    let client = (c.get_view("client_id") ?? std.json.Value.Null).as_str() ?? ((c.get_view("azp") ?? std.json.Value.Null).as_str() ?? "")
+    mcp.Principal {
+        subject: (c.get_view("sub") ?? std.json.Value.Null).as_str() ?? "",
+        client_id: client,
+        scopes,
+        audience,
+        issuer: (c.get_view("iss") ?? std.json.Value.Null).as_str() ?? "",
+        expires_at: (c.get_view("exp") ?? std.json.Value.Null).as_i64() ?? 0,
+    }
+}
