@@ -1,0 +1,114 @@
+namespace mcp
+
+const AUTH_RESOURCE: str = "http://localhost/mcp"
+
+priv fn auth_config() -> mcp.AuthConfig {
+    mcp.AuthConfig {
+        resource: AUTH_RESOURCE,
+        authorization_servers: ["https://auth.example.com"],
+        scopes_supported: ["mcp:read", "mcp:write"],
+        required_scopes: ["mcp:read"],
+        resource_name: "Test server",
+    }
+}
+
+priv fn auth_tokens() -> Vec<(str, mcp.Principal)> {
+    [
+        ("good", mcp.Principal { subject: "ada", client_id: "c1", scopes: ["mcp:read"], audience: [AUTH_RESOURCE] }),
+        ("other", mcp.Principal { subject: "bob", client_id: "c1", scopes: ["mcp:read"], audience: ["HTTP://LOCALHOST/mcp"] }),
+        ("elsewhere", mcp.Principal { subject: "ada", scopes: ["mcp:read"], audience: ["http://localhost/other"] }),
+        ("unscoped", mcp.Principal { subject: "ada", scopes: [], audience: [AUTH_RESOURCE] }),
+        ("expired", mcp.Principal { subject: "ada", scopes: ["mcp:read"], audience: [AUTH_RESOURCE], expires_at: 1 }),
+    ]
+}
+
+/// Answers who called.
+priv layer WhoTools: mcp.Tools needs { mcp.Sessions } {
+    fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "whoami" }] }
+    fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        match mcp.principal(ctx) {
+            .Some(p) => mcp.CallToolResult.text("${p.subject} ${std.text.join(p.scopes, " ")}"),
+            .None => mcp.CallToolResult.text("nobody"),
+        }
+    }
+}
+
+/// Runs `body` against an authorizing server on a free port.
+priv fn with_auth_server<R>(body: u16 -> R) -> R needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = mcp.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { mcp.serve_http_auth(mcp.Server { info: mcp.Implementation { name: "auth", version: "1" } }, mcp.HttpConfig { workers: 4 }, auth_config(), listener) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)
+    }
+}
+
+priv fn bearer(token: str) -> str { "${ACCEPT_BOTH}Authorization: Bearer ${token}\r\n" }
+
+priv fn header_line(e: Exchanged, name: str) -> str {
+    for line in e.head.lines() {
+        if line.lower().starts_with("${name}:") { return line[name.len() + 1..line.len()].trim() }
+    }
+    ""
+}
+
+test "auth: the protected resource metadata is served at its well-known paths" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let (scoped, root) = with_auth_server { port =>
+            (exchange(port, "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n"), exchange(port, "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n"))
+        }?
+        assert scoped.status == 200
+        assert scoped.body == "{\"resource\":\"http://localhost/mcp\",\"authorization_servers\":[\"https://auth.example.com\"],\"scopes_supported\":[\"mcp:read\",\"mcp:write\"],\"bearer_methods_supported\":[\"header\"],\"resource_name\":\"Test server\"}"
+        assert root.status == 200
+        assert mcp.resource_metadata_url("https://mcp.example.com/mcp/") == "https://mcp.example.com/.well-known/oauth-protected-resource/mcp"
+        assert mcp.resource_metadata_url("https://mcp.example.com") == "https://mcp.example.com/.well-known/oauth-protected-resource"
+    }
+}
+
+test "auth: a request without a good token is challenged" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let results = with_auth_server { port =>
+            [
+                post(port, ACCEPT_BOTH, INIT),
+                post(port, bearer("nope"), INIT),
+                post(port, bearer("elsewhere"), INIT),
+                post(port, bearer("unscoped"), INIT),
+                post(port, bearer("expired"), INIT),
+                post(port, "${ACCEPT_BOTH}Authorization: Basic Z29vZA==\r\n", INIT),
+            ]
+        }?
+        assert results[0].status == 401
+        assert header_line(results[0], "www-authenticate") == "Bearer realm=\"mcp\", resource_metadata=\"http://localhost/.well-known/oauth-protected-resource/mcp\", scope=\"mcp:read\""
+        assert results[1].status == 401
+        assert header_line(results[1], "www-authenticate").contains("error=\"invalid_token\"")
+        assert results[2].status == 401
+        assert header_line(results[2], "www-authenticate").contains("issued for another resource")
+        assert results[3].status == 403
+        assert header_line(results[3], "www-authenticate").contains("error=\"insufficient_scope\"")
+        assert results[4].status == 401
+        assert header_line(results[4], "www-authenticate").contains("expired")
+        assert results[5].status == 401
+    }
+}
+
+test "auth: a good token reaches the handler, and a session stays with its principal" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
+        let (init, mine, theirs, modern) = with_auth_server { port =>
+            let init = post(port, bearer("good"), INIT)
+            let session = "Mcp-Session-Id: ${session_of(init)}\r\n"
+            let mine = post(port, "${bearer("good")}${session}", call)
+            let theirs = post(port, "${bearer("other")}${session}", call)
+            let modern = exchange(port, modern_post("tools/call", "whoami", "\"name\":\"whoami\",").replace("Connection: close\r\n", "Connection: close\r\nAuthorization: Bearer other\r\n"))
+            (init, mine, theirs, modern)
+        }?
+        assert init.status == 200
+        assert mine.status == 200
+        assert mine.body.contains("\"text\":\"ada mcp:read\"")
+        assert theirs.status == 403
+        assert modern.status == 200
+        assert modern.body.contains("\"text\":\"bob mcp:read\"")
+    }
+}

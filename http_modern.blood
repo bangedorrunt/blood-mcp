@@ -5,7 +5,7 @@ namespace mcp
 const SSE_HEAD: str = "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n"
 
 /// Answers a 2026-07-28 POST. Answers whether the connection may serve another request.
-priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, msg: mcp.Incoming) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, msg: mcp.Incoming, principal: str) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     if msg.kind is .Response {
         write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a 2026-07-28 client sends no responses" }, "")
         return req.keep_alive
@@ -38,6 +38,7 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
     if streams_messages(msg.method) && (!mcp.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
         write_head(fd, 200, SSE_HEAD)
         let stream = mcp.Sessions.open_stream("", .Events(fd))
+        if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
         let reply = mcp.handle_modern(server, stream, msg, meta)
         if reply.status != 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
         mcp.Sessions.drop_stream(stream)
@@ -45,6 +46,7 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
     }
     // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`.
     let stream = mcp.Sessions.open_stream("", .Reply(fd))
+    if !principal.is_empty() { mcp.Sessions.set_principal("", stream, principal) }
     let reply = mcp.handle_modern(server, stream, msg, meta)
     mcp.Sessions.drop_stream(stream)
     // The early answer closed the connection.

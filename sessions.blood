@@ -27,6 +27,8 @@ priv struct SessionState {
     subscriptions: Vec<str> = []
     next_request: u64 = 0
     standalone: u64 = 0
+    /// The JSON of the principal the session belongs to, or `""`.
+    principal: str = ""
 }
 
 priv struct StreamState {
@@ -99,6 +101,7 @@ priv struct State {
     listeners: Map<u64, Listener> = Map.new()
     tasks: Map<str, mcp.TaskState> = Map.new()
     stream_tasks: Map<u64, str> = Map.new()
+    stream_principals: Map<u64, str> = Map.new()
     next_stream: u64 = 1
 }
 
@@ -167,6 +170,11 @@ pub shareable service mcp.Sessions {
     /// Whether the client closed the connection a 2026-07-28 HTTP request's answer goes to,
     /// which cancels the request.
     fn peer_gone(stream: u64) -> bool;
+    /// Records the principal (JSON) a request on `stream` comes from, or, with stream `0`,
+    /// the one `session` belongs to.
+    fn set_principal(session: str, stream: u64, principal: str);
+    /// The principal (JSON) of `stream`, else of `session`, or `""`.
+    fn principal(session: str, stream: u64) -> str;
     /// The key that signs `requestState` (32 bytes, random per process).
     fn state_key() -> [u8; 32];
     /// Makes `stream` a `subscriptions/listen` stream with `filter`, its notifications tagged with
@@ -386,6 +394,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
             let _ = s.streams.remove(stream)
             let _ = s.listeners.remove(stream)
             let _ = s.stream_tasks.remove(stream)
+            let _ = s.stream_principals.remove(stream)
         }
     }
     fn is_detached(stream: u64) -> bool {
@@ -422,6 +431,30 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Poll, s
     }
     fn forget_request(session: str, id: str) {
         std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.remove("${session}\n${id}") }
+    }
+    fn set_principal(session: str, stream: u64, principal: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if stream > 0 {
+                s.stream_principals.insert(stream, principal.clone())
+            } else {
+                let st = s.sessions.remove(session) ?? SessionState {}
+                st.principal = principal.clone()
+                s.sessions.insert(session.clone(), st)
+            }
+        }
+    }
+    fn principal(session: str, stream: u64) -> str {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let own = s.stream_principals.get_cloned(stream) ?? ""
+            if !own.is_empty() {
+                own
+            } else {
+                match s.sessions.get_view(session) {
+                    .Some(st) => st.principal.clone(),
+                    .None => "",
+                }
+            }
+        }
     }
     fn peer_gone(stream: u64) -> bool {
         let sink = std.sync.Shared.with_mutex(state) { mut s => mcp.sink_of(s, stream) }

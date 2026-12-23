@@ -29,9 +29,20 @@ pub fn mcp.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
 /// Serves MCP over Streamable HTTP on `listener` until the enclosing task scope is cancelled,
 /// with `config.workers` connections at a time.
 pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.os.Fd) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    provide { mcp.TokenVerifier.None } { mcp.serve_listener(server, config, .None, listener) }
+}
+
+/// `serve_http` for a server that checks tokens: every request needs a bearer token the
+/// `mcp.TokenVerifier` accepts, issued for `auth.resource` and holding `auth.required_scopes`.
+/// The Protected Resource Metadata is served at its well-known paths.
+pub fn mcp.serve_http_auth(server: mcp.Server, config: mcp.HttpConfig, auth: mcp.AuthConfig, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    mcp.serve_listener(server, config, .Some(auth.clone()), listener)
+}
+
+priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let raw = listener.borrow().raw_fd()
-    let _ = std.tasks.run_workers(config.workers) { _ => mcp.accept_loop(server, config, raw) }
+    let _ = std.tasks.run_workers(config.workers) { _ => mcp.accept_loop(server, config, auth, raw) }
 }
 
 /// A parsed request: the head's fields this transport reads, and the body.
@@ -51,7 +62,7 @@ priv struct HttpRequest {
     headers: Vec<(str, str)>
 }
 
-priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, listener: i32) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let lfd = std.os.from_raw(listener)
@@ -60,7 +71,7 @@ priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, listener: i3
         match move r {
             .Ok(conn) => {
                 std.sys.Net.set_nonblocking(conn, true) ?? ()
-                mcp.serve_conn(server, config, conn.borrow().raw_fd())
+                mcp.serve_conn(server, config, auth, conn.borrow().raw_fd())
                 std.sys.Net.close_quiet(move conn)
             },
             .Err(_) => {
@@ -85,11 +96,11 @@ priv fn mcp.wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll
 }
 
 /// Serves the requests on connection `fd` until it closes, goes idle or asks to close.
-priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, fd: i32) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let buf = std.bytes.Bytes.new()
     loop {
         let .Some(req) = mcp.read_request(config, fd, mut buf) else { return }
-        if !mcp.respond(server, config, fd, req) { return }
+        if !mcp.respond(server, config, auth, fd, req) { return }
     }
 }
 
@@ -196,7 +207,11 @@ priv fn mcp.header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
 }
 
 /// Answers `req`. Answers whether the connection may serve another request.
-priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if auth is .Some(a) && req.method is .Get && is_metadata_path(a, req.path) {
+        mcp.write_response(fd, 200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
+        return req.keep_alive
+    }
     if req.path != config.path {
         mcp.write_plain(fd, 404, "not found", "")
         return req.keep_alive
@@ -213,8 +228,28 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: Ht
         mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
         return req.keep_alive
     }
+    let principal = match auth {
+        .Some(a) => {
+            let checked = try mcp.authorize(a, mcp.header_of(req, "authorization") ?? "")
+            match checked {
+                .Ok(p) => std.json.encode(p),
+                .Err(e) => {
+                    let status = mcp.auth_status(e)
+                    let code = if status == 403 { mcp.FORBIDDEN } else { mcp.UNAUTHORIZED }
+                    mcp.write_rpc_error(fd, status, mcp.RpcError { code, message: std.text.show(e) }, "WWW-Authenticate: ${mcp.auth_challenge(a, e)}\r\n")
+                    return req.keep_alive
+                },
+            }
+        },
+        .None => "",
+    }
+    // A session belongs to the principal that created it.
+    if !principal.is_empty() && !req.session.is_empty() && !same_principal(mcp.Sessions.principal(req.session, 0), principal) {
+        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.FORBIDDEN, message: "the session belongs to another principal" }, "")
+        return req.keep_alive
+    }
     match req.method {
-        .Post => mcp.respond_post(server, config, fd, req),
+        .Post => mcp.respond_post(server, config, fd, req, principal),
         .Get => {
             mcp.respond_get(config, fd, req)
             false
@@ -236,7 +271,7 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: Ht
     }
 }
 
-priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, principal: str) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
         mcp.write_rpc_error(fd, 406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
         return req.keep_alive
@@ -252,7 +287,7 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
         },
     }
     if mcp.is_modern(msg, req.protocol) {
-        return respond_modern(server, config, fd, req, msg)
+        return respond_modern(server, config, fd, req, msg, principal)
     }
     if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
         mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
@@ -261,6 +296,7 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
     if msg.kind is .Request && msg.method == "initialize" {
         let session = mcp.new_session_id()
         mcp.Sessions.open(session)
+        if !principal.is_empty() { mcp.Sessions.set_principal(session, 0, principal) }
         let reply = mcp.handle(server, session, 0, msg)
         mcp.write_response(fd, 200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
         return req.keep_alive
@@ -421,6 +457,7 @@ priv fn mcp.reason(status: u16) -> str {
         200 => "OK",
         202 => "Accepted",
         400 => "Bad Request",
+        401 => "Unauthorized",
         403 => "Forbidden",
         404 => "Not Found",
         405 => "Method Not Allowed",
@@ -429,6 +466,7 @@ priv fn mcp.reason(status: u16) -> str {
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     }
 }

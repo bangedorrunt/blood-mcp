@@ -1,0 +1,200 @@
+/// Authorization on the server (MCP authorization, OAuth 2.1 resource server): every request
+/// carries `Authorization: Bearer <token>`, an `mcp.TokenVerifier` checks the token, and the
+/// server publishes its Protected Resource Metadata (RFC 9728) so clients find the
+/// authorization server.
+///
+/// Serve with `mcp.serve_http_auth(server, config, auth, listener)` and provide a
+/// `mcp.TokenVerifier`. A handler reads who called with `mcp.principal(ctx)`.
+namespace mcp
+
+/// Who a verified token speaks for.
+@derive(std.Json, std.Show)
+pub struct mcp.Principal {
+    @std.Json(omit_empty: true) pub subject: str = ""
+    @std.Json(rename: "clientId", omit_empty: true) pub client_id: str = ""
+    pub scopes: Vec<str> = []
+    /// The resources the token was issued for (`aud`).
+    pub audience: Vec<str> = []
+    @std.Json(omit_empty: true) pub issuer: str = ""
+    /// When the token expires, in Unix seconds; `0` when unknown.
+    @std.Json(rename: "expiresAt") pub expires_at: i64 = 0
+}
+
+/// Why a request isn't authorized.
+@derive(std.Show)
+pub enum mcp.AuthError {
+    /// No bearer token.
+    Missing
+    /// The token is malformed, unknown, revoked or otherwise refused.
+    Invalid { detail: str }
+    Expired
+    /// The token was issued for another resource.
+    WrongAudience
+    /// The token lacks a scope the server requires.
+    InsufficientScope
+    /// The verifier couldn't decide (its authorization server is down, say).
+    Unavailable { detail: str }
+}
+
+/// Checks bearer tokens.
+pub shareable service mcp.TokenVerifier {
+    /// The principal `token` speaks for. Audience and scopes are checked afterwards, against
+    /// `mcp.AuthConfig`.
+    fn verify(token: str) -> mcp.Principal fails { mcp.AuthError };
+}
+
+/// Refuses every token: for servers without authorization.
+pub layer mcp.TokenVerifier.None: mcp.TokenVerifier {
+    fn verify(_token: str) -> mcp.Principal fails { mcp.AuthError } {
+        fail mcp.AuthError.Invalid { detail: "this server checks no tokens" }
+    }
+}
+
+/// Accepts exactly the tokens in `tokens`, each with its principal. For development, tests
+/// and pre-shared tokens.
+pub layer mcp.TokenVerifier.Static(tokens: Vec<(str, mcp.Principal)>): mcp.TokenVerifier needs { std.sys.Clock } {
+    fn verify(token: str) -> mcp.Principal fails { mcp.AuthError } {
+        for (t, p) in tokens {
+            if std.crypto.ct_eq(std.bytes.of_str(t).view_of(), std.bytes.of_str(token).view_of()) {
+                if p.expires_at > 0 && p.expires_at <= std.sys.Clock.wall().ns / 1_000_000_000 { fail .Expired }
+                return p.clone()
+            }
+        }
+        fail mcp.AuthError.Invalid { detail: "unknown token" }
+    }
+}
+
+/// How the server checks requests.
+pub struct mcp.AuthConfig {
+    /// This server's canonical URI (RFC 8707), such as `https://mcp.example.com/mcp`. A
+    /// token's audience must name it.
+    pub resource: str
+    /// The authorization servers' issuer URLs, listed in the Protected Resource Metadata.
+    pub authorization_servers: Vec<str>
+    /// The scopes advertised in the metadata.
+    pub scopes_supported: Vec<str> = []
+    /// The scopes every request needs; also the `scope` a challenge asks for.
+    pub required_scopes: Vec<str> = []
+    /// A human-readable name for the metadata's `resource_name`.
+    pub resource_name: str = ""
+    /// The `realm` of `WWW-Authenticate` challenges.
+    pub realm: str = "mcp"
+}
+
+/// The URL of the Protected Resource Metadata for `resource` (RFC 9728 §3.1): the well-known
+/// path goes between the host and the resource's path.
+pub fn mcp.resource_metadata_url(resource: str) -> str {
+    let scheme_end = (try resource.find("://")).ok() ?? return "${resource}/.well-known/oauth-protected-resource"
+    let path_start = (try resource.find_from("/", scheme_end + 3)).ok() ?? return "${resource}/.well-known/oauth-protected-resource"
+    let origin = resource[0..path_start]
+    let path = resource[path_start..resource.len()]
+    let trimmed = if path.ends_with("/") { path[0..path.len() - 1] } else { path }
+    "${origin}/.well-known/oauth-protected-resource${trimmed}"
+}
+
+/// The path of `url` (from its first `/` after the authority), or `"/"`.
+priv fn mcp.path_of(url: str) -> str {
+    let scheme_end = (try url.find("://")).ok() ?? return "/"
+    let start = (try url.find_from("/", scheme_end + 3)).ok() ?? return "/"
+    url[start..url.len()].clone()
+}
+
+/// The Protected Resource Metadata document (RFC 9728 §2).
+pub fn mcp.resource_metadata(auth: mcp.AuthConfig) -> str {
+    let out = "{\"resource\":${std.json.encode(auth.resource)},\"authorization_servers\":${std.json.encode(auth.authorization_servers)}"
+    if !auth.scopes_supported.is_empty() { out.push(",\"scopes_supported\":${std.json.encode(auth.scopes_supported)}") }
+    out.push(",\"bearer_methods_supported\":[\"header\"]")
+    if !auth.resource_name.is_empty() { out.push(",\"resource_name\":${std.json.encode(auth.resource_name)}") }
+    out.push("}")
+    out
+}
+
+/// Whether two resource URIs name the same resource: scheme and host compare without case,
+/// and a bare host's trailing `/` doesn't count.
+pub fn mcp.same_resource(a: str, b: str) -> bool { mcp.canonical_resource(a) == mcp.canonical_resource(b) }
+
+priv fn mcp.canonical_resource(s: str) -> str {
+    let scheme_end = (try s.find("://")).ok() ?? return s.lower()
+    let rest_start = scheme_end + 3
+    let path_start = (try s.find_from("/", rest_start)).ok() ?? s.len()
+    let path = s[path_start..s.len()]
+    let kept = if path == "/" { "" } else { path }
+    "${s[0..path_start].lower()}${kept}"
+}
+
+/// Checks a request's `Authorization` header against `auth`: the token's principal, or why not.
+pub fn mcp.authorize(auth: mcp.AuthConfig, header: str) -> mcp.Principal needs { mcp.TokenVerifier } fails { mcp.AuthError } {
+    let value = header.trim()
+    if value.is_empty() { fail mcp.AuthError.Missing }
+    if value.len() <= 7 || value[0..7].lower() != "bearer " { fail mcp.AuthError.Invalid { detail: "the Authorization header must use the Bearer scheme" } }
+    let token = value[7..value.len()].trim()
+    if token.is_empty() { fail mcp.AuthError.Invalid { detail: "the bearer token is empty" } }
+    let p = mcp.TokenVerifier.verify(token)?
+    let for_us = for a in p.audience {
+        if mcp.same_resource(a, auth.resource) { break true }
+    } else { false }
+    if !for_us { fail mcp.AuthError.WrongAudience }
+    for s in auth.required_scopes {
+        if !p.scopes.contains(s) { fail mcp.AuthError.InsufficientScope }
+    }
+    p
+}
+
+/// The HTTP status for `e`: 403 for a missing scope, 503 when the verifier couldn't decide,
+/// else 401.
+pub fn mcp.auth_status(e: mcp.AuthError) -> u16 {
+    match e {
+        .InsufficientScope => 403,
+        .Unavailable { .. } => 503,
+        _ => 401,
+    }
+}
+
+/// The `WWW-Authenticate` challenge for `e` (RFC 6750 §3, RFC 9728 §5.1).
+pub fn mcp.auth_challenge(auth: mcp.AuthConfig, e: mcp.AuthError) -> str {
+    let params: Vec<str> = ["realm=${mcp.quoted(auth.realm)}", "resource_metadata=${mcp.quoted(mcp.resource_metadata_url(auth.resource))}"]
+    if !auth.required_scopes.is_empty() { params.push("scope=${mcp.quoted(std.text.join(auth.required_scopes, " "))}") }
+    match e {
+        .Missing | .Unavailable { .. } => (),
+        .InsufficientScope => {
+            params.push("error=\"insufficient_scope\"")
+            params.push("error_description=\"the token lacks a required scope\"")
+        },
+        .Invalid { detail } => {
+            params.push("error=\"invalid_token\"")
+            params.push("error_description=${mcp.quoted(detail)}")
+        },
+        .Expired => params.push("error=\"invalid_token\", error_description=\"the token expired\""),
+        .WrongAudience => params.push("error=\"invalid_token\", error_description=\"the token was issued for another resource\""),
+    }
+    "Bearer ${std.text.join(params, ", ")}"
+}
+
+priv fn mcp.quoted(s: str) -> str { "\"${s.replace("\\", "\\\\").replace("\"", "\\\"")}\"" }
+
+/// The principal of the request `ctx` answers, when the server checks tokens.
+pub fn mcp.principal(ctx: mcp.Ctx) -> Option<mcp.Principal> needs { mcp.Sessions } {
+    let text = mcp.Sessions.principal(ctx.session, ctx.stream)
+    if text.is_empty() { return .None }
+    (try std.json.decode<mcp.Principal>(text)).ok()
+}
+
+/// JSON-RPC error codes for refused authorization (in the HTTP error's body; the status and
+/// `WWW-Authenticate` are what clients act on).
+pub const mcp.UNAUTHORIZED: i64 = -32001
+pub const mcp.FORBIDDEN: i64 = -32003
+
+/// Whether `path` is where the Protected Resource Metadata is served: its RFC 9728 path, or
+/// the root well-known path.
+priv fn mcp.is_metadata_path(auth: mcp.AuthConfig, path: str) -> bool {
+    path == mcp.path_of(mcp.resource_metadata_url(auth.resource)) || path == "/.well-known/oauth-protected-resource"
+}
+
+/// Whether two principals (JSON) are the same caller: same subject and client. An empty
+/// `stored` matches anything.
+priv fn mcp.same_principal(stored: str, current: str) -> bool {
+    if stored.is_empty() { return true }
+    let a = (try std.json.decode<mcp.Principal>(stored)).ok() ?? return false
+    let b = (try std.json.decode<mcp.Principal>(current)).ok() ?? return false
+    a.subject == b.subject && a.client_id == b.client_id
+}
