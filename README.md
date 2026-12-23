@@ -813,7 +813,7 @@ blood check && blood lint
 | `events_compat_tests.blood` | `KnownClients`: ChatGPT's dialect on 2025 sessions, `capabilities.events`, `eventId` webhook-ids, optional `Mcp-Name` |
 | `client_events_tests.blood` | The Events client against this server |
 | `events_interop_tests.blood` | AI SDK, TanStack AI, Mastra and the Python SDK's Events client, over webhooks (Docker) |
-| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, and `max_connections` |
+| `http_transport_tests.blood` | Status codes and headers over a real socket, cancelling by closing the connection, idle keep-alive connections that hold no worker, `max_connections`, mounting in a site's routes (shared `GET /`, `Accept` ranking, the site's `check_head`, a clashing `POST`) |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `client_tests.blood` | The client against this server on both revisions: tools, input, resources, prompts, completions, skills |
 | `readme_tests.blood` | The examples in this README |
