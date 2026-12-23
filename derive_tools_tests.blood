@@ -151,3 +151,16 @@ test "derive: a Ctx parameter receives the request's context" {
         assert events[0].1.contains("chatty got hi")
     }
 }
+
+/// A place to look something up.
+@derive(std.Json, mcp.JsonSchema)
+priv struct LookupArgs {
+    /// The city.
+    city: str
+    days: Option<u8>
+    tags: Vec<str> = []
+}
+
+test "derive: JsonSchema writes a struct's schema" {
+    assert LookupArgs.json_schema() == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"The city.\"},\"days\":{\"type\":[\"integer\",\"null\"],\"minimum\":0},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"city\"]}"
+}

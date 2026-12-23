@@ -22,6 +22,41 @@ namespace mcp
 )
 pub trait mcp.ToolService {}
 
+/// `@derive(mcp.JsonSchema)` on a struct writes `fn {T}.json_schema() -> str`: the JSON Schema
+/// of the struct's JSON, built the way `@derive(mcp.ToolService)` builds its schemas. Use it
+/// for a hand-written tool's `input_schema`, with `mcp.decode_args<T>` decoding the same
+/// struct, so the schema and the decoding can't disagree.
+@deriver(mcp.internal.derive_json_schema, outputs: ["fn {T}.json_schema"])
+pub trait mcp.JsonSchema {}
+
+@budget(max_steps: 5000000)
+pub fn mcp.internal.derive_json_schema(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        mcp.internal.json_schema_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn mcp.internal.json_schema_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Struct { fields, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "`@derive(mcp.JsonSchema)` applies to a struct" }
+    }
+    let b = std.meta.builder(s)
+    let schema = "{${mcp.internal.struct_schema(s, fields, 0)?}}"
+    let str_ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let f = std.meta.Item.Fn {
+        name: "${info.name}.json_schema",
+        params: [],
+        return_type: str_ty,
+        needs: [],
+        overflow: .Default,
+        body: quote { $schema },
+    }
+    std.meta.items(b, [f])
+}
+
 /// What a derived `list` body knows about one tool.
 pub struct mcp.internal.ToolSpec {
     pub name: str
@@ -254,18 +289,7 @@ priv fn mcp.internal.schema_of(s: std.meta.Schema, t: std.meta.Ty, field: str, d
                 ""
             } else {
                 match d.shape {
-                    std.meta.DefShape.Struct { fields, .. } => {
-                        let props: Vec<str> = []
-                        let required: Vec<str> = []
-                        for f in fields {
-                            if f.private { continue }
-                            let fs = mcp.internal.schema_of(s, f.ty, f.name, f.doc.trim(), depth + 1)?
-                            props.push("${std.json.encode(f.name)}:${fs}")
-                            if f.default is .Required && !mcp.internal.is_option(s, f.ty) { required.push(std.json.encode(f.name)) }
-                        }
-                        let obj = mcp.internal.object_schema(props, required)
-                        obj[1..obj.len() - 1].clone()
-                    },
+                    std.meta.DefShape.Struct { fields, .. } => mcp.internal.struct_schema(s, fields, depth)?,
                     std.meta.DefShape.Enum { variants, .. } => {
                         let names: Vec<str> = []
                         for v in variants {
@@ -286,6 +310,22 @@ priv fn mcp.internal.schema_of(s: std.meta.Schema, t: std.meta.Ty, field: str, d
     if !base.is_empty() { parts.push(base) }
     if !doc.is_empty() { parts.push("\"description\":${std.json.encode(doc)}") }
     "{${std.text.join(parts, ",")}}"
+}
+
+/// A struct's object schema, without its braces: one property per public field, each with
+/// its doc comment as its description; a field without a default that isn't an `Option` is
+/// required.
+priv fn mcp.internal.struct_schema(s: std.meta.Schema, fields: Vec<std.meta.Field>, depth: u64) -> str fails { std.meta.Refused } {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for f in fields {
+        if f.private { continue }
+        let fs = mcp.internal.schema_of(s, f.ty, f.name, f.doc.trim(), depth + 1)?
+        props.push("${std.json.encode(f.name)}:${fs}")
+        if f.default is .Required && !mcp.internal.is_option(s, f.ty) { required.push(std.json.encode(f.name)) }
+    }
+    let obj = mcp.internal.object_schema(props, required)
+    obj[1..obj.len() - 1].clone()
 }
 
 /// `schema` widened to also accept `null`, which is how `std.Json` writes `Option.None`:

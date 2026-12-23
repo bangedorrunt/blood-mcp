@@ -98,26 +98,29 @@ provide a different layer for it. Each operation becomes a tool:
   gets `isError: true` and the message) and `mcp.RpcError` (a protocol error). The deriver
   refuses any other failure type.
 
-The deriver can't read `@std.Json(rename: ...)` and `rename_all`, so a schema names fields as
-they're declared. A type that renames its keys gets a schema that doesn't match its JSON. It
-also can't read doc comments on struct fields, so field schemas have no `description`. Enums
-whose variants carry fields have no schema and are refused. When you need any of these, write
-the `mcp.Tools` layer by hand.
+A struct field's doc comment becomes its `description`. The deriver can't read
+`@std.Json(rename: ...)` and `rename_all`, so a schema names fields as they're declared, and a
+type that renames its keys gets a schema that doesn't match its JSON. Enums whose variants
+carry fields have no schema and are refused. When you need any of these, write the
+`mcp.Tools` layer by hand.
 
 ### Writing the tools layer by hand
 
 A hand-written `mcp.Tools` layer controls the schemas and the dispatch:
 
 ```blood
-@derive(std.Json)
-priv struct GreetArgs { name: str }
+@derive(std.Json, mcp.JsonSchema)
+priv struct GreetArgs {
+    /// Who to greet.
+    name: str
+}
 
 priv layer GreeterTools: mcp.Tools {
     fn list() -> Vec<mcp.Tool> {
         [mcp.Tool {
             name: "greet",
             description: .Some("Says hello"),
-            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+            input_schema: GreetArgs.json_schema(),
         }]
     }
     fn call(_ctx: mcp.Ctx, name: str, args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
@@ -133,7 +136,10 @@ priv layer GreeterTools: mcp.Tools {
 }
 ```
 
-`mcp.decode_args<T>` fails with `INVALID_PARAMS` when the arguments don't decode as `T`.
+`@derive(mcp.JsonSchema)` writes `GreetArgs.json_schema()` from the struct, the same way the
+tool deriver builds schemas, so the schema the client sees and the struct
+`mcp.decode_args<GreetArgs>` decodes can't drift apart. `mcp.decode_args<T>` fails with
+`INVALID_PARAMS` when the arguments don't decode as `T`.
 
 ## Streamable HTTP
 
