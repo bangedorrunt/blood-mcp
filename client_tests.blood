@@ -88,7 +88,7 @@ priv fn session(port: u16, preferred: str) -> Seen needs { mcp.ClientIo } fails 
 }
 
 test "client: negotiates 2026-07-28 with this server and drives MRTR" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -114,7 +114,7 @@ test "client: negotiates 2026-07-28 with this server and drives MRTR" {
 }
 
 test "client: pinned to 2025-11-25 it initializes and answers requests on the stream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -155,7 +155,7 @@ priv fn skills_session(port: u16, preferred: str) -> Vec<str> needs { mcp.Client
 }
 
 test "client: lists, loads and verifies the server's skills on both revisions" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

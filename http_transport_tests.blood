@@ -58,7 +58,7 @@ priv fn with_server<R>(body: u16 -> R) -> R needs { mcp.Features, std.sys.Net, s
 }
 
 test "http: initialize answers JSON with a session id, and a notification gets 202" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (init, note) = with_server { port =>
             let init = post(port, ACCEPT_BOTH, INIT)
             let note = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session_of(init)}\r\n", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
@@ -74,7 +74,7 @@ test "http: initialize answers JSON with a session id, and a notification gets 2
 }
 
 test "http: a tool call streams SSE with a priming event, then the response" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let call = with_server { port =>
             let s = session_of(post(port, ACCEPT_BOTH, INIT))
             post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\"}}")
@@ -88,7 +88,7 @@ test "http: a tool call streams SSE with a priming event, then the response" {
 }
 
 test "http: requests outside a session are refused" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (missing, unknown) = with_server { port =>
             let ping = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
             (post(port, ACCEPT_BOTH, ping), post(port, "${ACCEPT_BOTH}Mcp-Session-Id: nope\r\n", ping))
@@ -99,7 +99,7 @@ test "http: requests outside a session are refused" {
 }
 
 test "http: Origin and Host from elsewhere are forbidden (DNS rebinding)" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (origin, host, local_origin) = with_server { port =>
             let origin = post(port, "${ACCEPT_BOTH}Origin: http://evil.example.com\r\n", INIT)
             let host = exchange(port, "POST /mcp HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
@@ -113,14 +113,14 @@ test "http: Origin and Host from elsewhere are forbidden (DNS rebinding)" {
 }
 
 test "http: an unsupported MCP-Protocol-Version is a 400" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = with_server { port => post(port, "${ACCEPT_BOTH}MCP-Protocol-Version: 1999-01-01\r\n", INIT) }?
         assert r.status == 400
     }
 }
 
 test "http: a POST must accept both JSON and SSE, and send JSON" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (accept, media, bad_json) = with_server { port =>
             let accept = post(port, "Accept: application/json\r\n", INIT)
             let media = exchange(port, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n${ACCEPT_BOTH}Content-Length: 2\r\nConnection: close\r\n\r\n{}")
@@ -135,7 +135,7 @@ test "http: a POST must accept both JSON and SSE, and send JSON" {
 }
 
 test "http: DELETE ends a session, and other paths and methods are refused" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (deleted, after, other_path, put) = with_server { port =>
             let s = session_of(post(port, ACCEPT_BOTH, INIT))
             let deleted = exchange(port, "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: ${s}\r\nConnection: close\r\n\r\n")
@@ -152,7 +152,7 @@ test "http: DELETE ends a session, and other paths and methods are refused" {
 }
 
 test "http: keep-alive serves several requests on one connection" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let text = with_server { port =>
             let one = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\n\r\n${INIT}"
             let two = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}"
@@ -171,7 +171,7 @@ priv fn modern_post(method: str, name: str, params: str) -> str {
 }
 
 test "http: on 2026-07-28 closing the connection cancels the request" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

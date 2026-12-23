@@ -1,0 +1,717 @@
+/// Webhook delivery for the Events extension (SEP-3415): `events/subscribe` registers a callback
+/// URL and the server POSTs each event to it, signed with the client's Standard Webhooks secret,
+/// until the subscription expires or `events/unsubscribe` ends it.
+///
+/// Subscriptions live in memory (`mcp.Webhooks.Memory`), with short TTLs: after a restart a
+/// client's next refresh resubscribes it from its cursor. `mcp.serve_http` runs the deliveries
+/// on `mcp.WebhookConfig.workers` workers of its own: each check reads the event type with
+/// `mcp.Events.check`, and each subscription's messages go out in order, one at a time.
+namespace mcp
+
+/// How a server delivers webhooks.
+pub struct mcp.WebhookConfig {
+    /// Accept `events/subscribe` and `events/unsubscribe` without an authenticated caller,
+    /// which SEP-3415 forbids. Such subscriptions all share one owner, so anyone who knows a
+    /// subscription's URL, event name and arguments can unsubscribe it. Every new anonymous
+    /// subscription is verified, and a new secret on a refresh takes effect only once the
+    /// endpoint answers a challenge signed with it.
+    pub anonymous: bool = false
+    /// Accept `http` callback URLs (SEP-3415 requires `https`): for tests and local work only.
+    pub allow_http: bool = false
+    /// Deliver to loopback, private and other non-global addresses: for tests and local work only.
+    pub allow_private: bool = false
+    /// The shortest, longest and default lifetimes granted, in milliseconds.
+    pub min_ttl_ms: u64 = 60_000
+    pub max_ttl_ms: u64 = 3_600_000
+    pub default_ttl_ms: u64 = 3_600_000
+    /// How long an endpoint's verification for a principal and URL lasts.
+    pub verification_ttl_ms: u64 = 86_400_000
+    /// How long a POST waits for the endpoint's answer.
+    pub delivery_timeout_ms: u64 = 5_000
+    /// The waits between attempts at a message that failed; after the last it's given up on.
+    pub retry_delays_ms: Vec<u64> = [10_000, 60_000, 180_000, 360_000]
+    /// How long a secret replaced on refresh still signs deliveries.
+    pub secret_grace_ms: u64 = 300_000
+    /// Callback URL prefixes that need no verification handshake.
+    pub pre_verified: Vec<str> = []
+    /// The most subscriptions the server holds, and the most one owner holds for one URL.
+    pub max_subscriptions: u64 = 10_000
+    pub max_per_url: u64 = 100
+    /// The most verification POSTs to one host in a minute.
+    pub verifications_per_host: u64 = 10
+    /// Suspension: a subscription whose endpoint failed at least `suspend_failure_pct` percent
+    /// of at least `suspend_min_attempts` POSTs in the last `suspend_window_ms` is suspended,
+    /// and one POST probes it every `probe_after_ms`. A refresh or a probe that succeeds
+    /// resumes it.
+    pub suspend_min_attempts: u64 = 100
+    pub suspend_failure_pct: u64 = 95
+    pub suspend_window_ms: u64 = 3_600_000
+    pub probe_after_ms: u64 = 60_000
+    /// How many deliveries run at once.
+    pub workers: u64 = 4
+}
+
+/// SEP-3415's limit for a delivery body.
+pub const mcp.WEBHOOK_MAX_BODY: u64 = 262_144
+
+/// Who calls `events/subscribe` or `events/unsubscribe`.
+pub struct mcp.WebhookCaller {
+    /// `mcp.Principal` as JSON text, or `""` when unauthenticated.
+    pub principal: str = ""
+}
+
+/// What `/health`-style monitoring may show of a subscription: no URL, secret or arguments.
+pub struct mcp.WebhookInfo {
+    pub id: str
+    pub name: str
+    pub active: bool
+    /// RFC 3339, or `""`.
+    pub refresh_before: str
+    pub last_delivery_at: str
+    pub last_error: str
+    pub queued: u64
+}
+
+/// Webhook subscriptions and their deliveries.
+pub shareable service mcp.Webhooks {
+    /// Whether the server offers webhook delivery.
+    fn enabled() -> bool;
+    /// How many deliveries `mcp.serve_http` runs at once.
+    fn workers() -> u64;
+    /// Answers `events/subscribe` (`params` as received): the result, as JSON text.
+    fn subscribe(params: std.json.Value, caller: mcp.WebhookCaller) -> str fails { mcp.RpcError };
+    /// Answers `events/unsubscribe`.
+    fn unsubscribe(params: std.json.Value, caller: mcp.WebhookCaller) fails { mcp.RpcError };
+    /// Does one piece of delivery work that's due: a check, or a POST. Answers whether there
+    /// was any.
+    fn work() -> bool;
+    /// The live subscriptions.
+    fn list() -> Vec<mcp.WebhookInfo>;
+}
+
+/// No webhook delivery.
+pub layer mcp.Webhooks.None: mcp.Webhooks {
+    fn enabled() -> bool { false }
+    fn workers() -> u64 { 0 }
+    fn subscribe(_params: std.json.Value, _caller: mcp.WebhookCaller) -> str fails { mcp.RpcError } {
+        fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: events/subscribe" }
+    }
+    fn unsubscribe(_params: std.json.Value, _caller: mcp.WebhookCaller) fails { mcp.RpcError } {
+        fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: events/unsubscribe" }
+    }
+    fn work() -> bool { false }
+    fn list() -> Vec<mcp.WebhookInfo> { [] }
+}
+
+/// A message waiting to go to a subscription's endpoint.
+priv struct Outgoing {
+    /// `event`, `gap` or `terminated`.
+    kind: str
+    body: str
+    webhook_id: str
+    /// The watermark once this message is acknowledged or given up on.
+    cursor: Option<str> = .None
+    /// Attempts made so far.
+    attempts: u64 = 0
+    /// When to try next (monotonic ns).
+    next_at: u64 = 0
+}
+
+/// A webhook subscription.
+priv struct Hook {
+    id: str
+    owner: str
+    principal: str
+    url: str
+    name: str
+    arguments: std.json.Value
+    secret: Vec<u8>
+    previous: Vec<u8> = []
+    /// Until when (wall ms) `previous` still signs.
+    previous_until: u64 = 0
+    /// When it expires (wall ms).
+    refresh_before: u64
+    /// Where the next check reads from.
+    position: Option<str> = .None
+    /// The safe-to-persist cursor: everything at or before it was acknowledged or given up on.
+    watermark: Option<str> = .None
+    queue: Vec<Outgoing> = []
+    /// When to check next (monotonic ns).
+    next_check: u64 = 0
+    check_ms: u64 = 30_000
+    /// A worker is checking or posting for it.
+    busy: bool = false
+    active: bool = true
+    /// When a suspended subscription may probe (monotonic ns).
+    probe_at: u64 = 0
+    last_delivery_at: str = ""
+    last_error: str = ""
+    failed_since: str = ""
+    /// Recent POSTs: (wall ms, succeeded).
+    recent: Vec<(u64, bool)> = []
+    /// Bumped whenever the subscription is replaced, so a worker's late update is dropped.
+    generation: u64 = 0
+}
+
+priv struct HookState {
+    hooks: Map<str, Hook> = Map.new()
+    /// Verified (owner, URL) pairs, until when (wall ms).
+    verified: Map<str, u64> = Map.new()
+    /// Verification POSTs per host (wall ms).
+    verifications: Map<str, Vec<u64>> = Map.new()
+    generation: u64 = 0
+}
+
+/// A piece of work a worker took.
+priv enum HookJob {
+    Check { id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str> }
+    Post { id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing }
+}
+
+/// How a POST went.
+priv enum PostOutcome {
+    /// A 2xx, with the start of its body.
+    Accepted { body: str }
+    /// 410 or 413: not to be retried.
+    Refused { status: u16 }
+    /// A failure category: `connection_refused`, `timeout`, `tls_error`, `http_4xx` or `http_5xx`.
+    Failed { reason: str }
+}
+
+/// Webhook delivery with subscriptions in memory.
+pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState {})
+
+    fn enabled() -> bool { true }
+    fn workers() -> u64 { config.workers }
+
+    fn subscribe(params: std.json.Value, caller: mcp.WebhookCaller) -> str fails { mcp.RpcError } {
+        let owner = mcp.webhook_owner(config, caller)?
+        let sub = mcp.subscription_of(params)?
+        let delivery = params.get_view("delivery") ?? fail mcp.RpcError.invalid_params("delivery must be an object")
+        if !delivery.is_object() { fail mcp.RpcError.invalid_params("delivery must be an object") }
+        let mode = (delivery.get_view("mode") ?? std.json.Value.Null).as_str() ?? "webhook"
+        if mode != "webhook" { fail mcp.RpcError.invalid_params("delivery.mode must be \"webhook\": events/subscribe is for webhook delivery") }
+        let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.url is required")
+        mcp.check_callback_url(url, config.allow_http)?
+        let secret_text = (delivery.get_view("secret") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.secret is required")
+        let secret = mcp.parse_webhook_secret(secret_text)?
+        let t = mcp.event_type(sub.name) ?? fail mcp.EventError.NotFound.rpc()
+        if !t.offers(.Webhook) { fail mcp.EventError.Unsupported { feature: "deliveryMode", value: "webhook" }.rpc() }
+        let valid = try mcp.Events.validate(sub.name, sub.arguments)
+        if valid is .Err(e) { fail e.rpc() }
+        let id = mcp.webhook_id(owner, url, sub.name, sub.arguments)
+        let now = mcp.wall_ms()
+        let refresh_before = now + mcp.granted_ttl(config, params)
+        let anonymous = caller.principal.is_empty()
+
+        // A live subscription: refresh it.
+        let existing = std.sync.Shared.with_mutex(state) { mut s =>
+            match s.hooks.get_view(id) {
+                .Some(h) => Option<(Vec<u8>, bool)>.Some((h.secret.clone(), h.active)),
+                .None => Option<(Vec<u8>, bool)>.None,
+            }
+        }
+        if existing is .Some((current, _)) {
+            // Anyone can refresh an anonymous subscription: its endpoint must accept a new secret.
+            if anonymous && !std.crypto.ct_eq(current.view_of(), secret.view_of()) {
+                mcp.handshake(config, state, id, url, secret)?
+            }
+            let refreshed = std.sync.Shared.with_mutex(state) { mut s =>
+                let .Some(h) = s.hooks.remove(id) else { return Option<str>.None }
+                let was_active = h.active
+                if !std.crypto.ct_eq(h.secret.view_of(), secret.view_of()) {
+                    h.previous = h.secret.clone()
+                    h.previous_until = now + config.secret_grace_ms
+                    h.secret = secret.clone()
+                }
+                h.refresh_before = refresh_before
+                if !h.active {
+                    h.active = true
+                    h.probe_at = 0
+                    h.recent = []
+                }
+                let out = "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(mcp.rfc3339_ms(refresh_before))},\"cursor\":${mcp.cursor_json(h.watermark)},\"truncated\":false,\"deliveryStatus\":${mcp.delivery_status(h, was_active)}}"
+                s.hooks.insert(id.clone(), h)
+                Option<str>.Some(out)
+            }
+            if refreshed is .Some(out) { return out }
+        }
+
+        // A new one: within the limits, its endpoint verified, then its first read.
+        let over = std.sync.Shared.with_mutex(state) { mut s =>
+            if s.hooks.len() >= config.max_subscriptions { return Option<mcp.RpcError>.Some(mcp.EventError.ResourceExhausted { limit: "subscriptions", max: config.max_subscriptions }.rpc()) }
+            let same = 0u64
+            for k in s.hooks.keys_view() {
+                if s.hooks.get_view(k) is .Some(h) && h.owner == owner && h.url == url { same += 1 }
+            }
+            if same >= config.max_per_url { return Option<mcp.RpcError>.Some(mcp.EventError.ResourceExhausted { limit: "subscriptionsPerUrl", max: config.max_per_url }.rpc()) }
+            Option<mcp.RpcError>.None
+        }
+        if over is .Some(e) { fail e }
+        let key = "${owner}\n${url}"
+        let known = mcp.pre_verified(config, url) || (!anonymous && std.sync.Shared.with_mutex(state) { mut s =>
+            (s.verified.get(key) ?? 0) > now
+        })
+        if !known {
+            mcp.handshake(config, state, id, url, secret)?
+            if !anonymous {
+                let until = if refresh_before > now + config.verification_ttl_ms { refresh_before } else { now + config.verification_ttl_ms }
+                std.sync.Shared.with_mutex(state) { mut s => s.verified.insert(key.clone(), until) }
+            }
+        }
+        let first = try mcp.read_events(mcp.EventRequest { name: sub.name.clone(), arguments: sub.arguments.clone(), cursor: sub.cursor.clone(), max_age_ms: sub.max_age_ms, principal: caller.principal.clone() })
+        let read = match first {
+            .Ok(r) => r,
+            .Err(e) => fail e.rpc(),
+        }
+        let queue: Vec<Outgoing> = []
+        for o in read.events { queue.push(mcp.event_message(o)) }
+        let mono = std.sys.Clock.now()
+        let hook = Hook {
+            id: id.clone(),
+            owner: owner.clone(),
+            principal: caller.principal.clone(),
+            url: url.clone(),
+            name: sub.name.clone(),
+            arguments: sub.arguments.clone(),
+            secret: secret.clone(),
+            refresh_before,
+            position: read.end.clone(),
+            watermark: read.start.clone(),
+            queue,
+            next_check: if read.has_more { mono } else { mono + t.check_ms * 1_000_000 },
+            check_ms: t.check_ms,
+        }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            s.generation += 1
+            let h = hook.clone()
+            h.generation = s.generation
+            s.hooks.insert(id.clone(), h)
+        }
+        "{\"id\":${std.json.encode(id)},\"refreshBefore\":${std.json.encode(mcp.rfc3339_ms(refresh_before))},\"cursor\":${mcp.cursor_json(read.start)},\"truncated\":${read.truncated}}"
+    }
+
+    fn unsubscribe(params: std.json.Value, caller: mcp.WebhookCaller) fails { mcp.RpcError } {
+        let owner = mcp.webhook_owner(config, caller)?
+        let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("name must be the event type's name")
+        let arguments = params.get("arguments") ?? std.json.Value.parse("{}") ?? std.json.Value.Null
+        if !arguments.is_object() { fail mcp.RpcError.invalid_params("arguments must be an object") }
+        let delivery = params.get_view("delivery") ?? fail mcp.RpcError.invalid_params("delivery must be an object")
+        let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.url is required")
+        let id = mcp.webhook_id(owner, url, name, arguments)
+        let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
+        if !removed { fail mcp.RpcError { code: mcp.NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
+    }
+
+    fn work() -> bool {
+        let job = mcp.take_job(config, state)
+        let .Some(j) = job else { return false }
+        match j {
+            .Check { id, generation, name, arguments, principal, position } => mcp.run_check(config, state, id, generation, name, arguments, principal, position),
+            .Post { id, generation, url, secrets, message } => mcp.run_post(config, state, id, generation, url, secrets, message),
+        }
+        true
+    }
+
+    fn list() -> Vec<mcp.WebhookInfo> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<mcp.WebhookInfo> = []
+            for k in s.hooks.keys_view() {
+                if s.hooks.get_view(k) is .Some(h) {
+                    out.push(mcp.WebhookInfo { id: h.id.clone(), name: h.name.clone(), active: h.active, refresh_before: mcp.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
+                }
+            }
+            out
+        }
+    }
+}
+
+/// Runs webhook deliveries until the enclosing task scope is cancelled: `mcp.serve_http` calls
+/// it on its delivery workers.
+pub fn mcp.deliver_webhooks() needs { mcp.Webhooks, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        if !mcp.Webhooks.work() { std.sys.Clock.sleep(std.time.millis(50)) }
+    }
+}
+
+/// Wall-clock time in milliseconds.
+pub fn mcp.wall_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns.to_u64() / 1_000_000
+}
+
+/// Wall time `ms` (milliseconds) as RFC 3339.
+pub fn mcp.rfc3339_ms(ms: u64) -> str {
+    std.time.format_rfc3339(std.time.Timestamp { ns: (ms * 1_000_000).to_i64() })
+}
+
+/// The owner of a caller's subscriptions: its issuer and subject (or client), or the shared
+/// anonymous owner when `config.anonymous` allows callers without a principal.
+pub fn mcp.webhook_owner(config: mcp.WebhookConfig, caller: mcp.WebhookCaller) -> str fails { mcp.RpcError } {
+    if caller.principal.is_empty() {
+        if config.anonymous { return "anonymous" }
+        fail mcp.EventError.Forbidden { reason: "webhook subscriptions need an authenticated caller" }.rpc()
+    }
+    let p = std.json.decode<mcp.Principal>(caller.principal) ?? mcp.Principal {}
+    if !p.subject.is_empty() { return "${p.issuer}|sub|${p.subject}" }
+    if !p.client_id.is_empty() { return "${p.issuer}|client|${p.client_id}" }
+    fail mcp.EventError.Forbidden { reason: "the caller's principal names no subject or client" }.rpc()
+}
+
+/// Fails `INVALID_PARAMS` unless `url` is an absolute `https` URL (`http` too with
+/// `allow_http`) with a host and no credentials or fragment.
+pub fn mcp.check_callback_url(url: str, allow_http: bool) fails { mcp.RpcError } {
+    let rest = if url.starts_with("https://") {
+        url[8..url.len()].clone()
+    } else if url.starts_with("http://") {
+        if !allow_http { fail mcp.RpcError.invalid_params("delivery.url must be an https URL") }
+        url[7..url.len()].clone()
+    } else {
+        fail mcp.RpcError.invalid_params("delivery.url must be an https URL")
+    }
+    if url.contains("#") { fail mcp.RpcError.invalid_params("delivery.url must not have a fragment") }
+    let end = (try rest.find("/")).ok() ?? rest.len()
+    let authority = rest[0..end].clone()
+    if authority.contains("@") { fail mcp.RpcError.invalid_params("delivery.url must not carry credentials") }
+    if mcp.host_of_authority(authority).is_empty() { fail mcp.RpcError.invalid_params("delivery.url needs a host") }
+    for i in 0..url.len() {
+        let b = url.byte(i)
+        if b <= 0x20 || b >= 0x7f { fail mcp.RpcError.invalid_params("delivery.url is not a valid URL") }
+    }
+}
+
+/// The host of URL `url`, lowercased.
+pub fn mcp.url_host(url: str) -> str {
+    let start = (try url.find("://")).ok() ?? return ""
+    let rest = url[start + 3..url.len()].clone()
+    let end = (try rest.find("/")).ok() ?? rest.len()
+    mcp.host_of_authority(rest[0..end].clone()).lower()
+}
+
+/// The bytes of a Standard Webhooks secret: `whsec_` and the base64 of 24 to 64 bytes.
+pub fn mcp.parse_webhook_secret(text: str) -> Vec<u8> fails { mcp.RpcError } {
+    if !text.starts_with("whsec_") { fail mcp.RpcError.invalid_params("delivery.secret must be whsec_ followed by base64") }
+    let raw = std.bytes.of_str(text[6..text.len()])
+    let bytes = (try std.enc.base64_decode_vec(raw.view_of(), .Standard)).ok() ?? fail mcp.RpcError.invalid_params("delivery.secret must be whsec_ followed by base64")
+    if bytes.len() < 24 || bytes.len() > 64 { fail mcp.RpcError.invalid_params("delivery.secret must hold 24 to 64 bytes") }
+    bytes
+}
+
+/// The lifetime granted (ms) for a subscribe's `ttlMs`: absent is the default, a number is
+/// clamped to the bounds, and `null` (no expiry) gets the longest, since subscriptions aren't
+/// kept across restarts.
+pub fn mcp.granted_ttl(config: mcp.WebhookConfig, params: std.json.Value) -> u64 {
+    let asked = match params.get_view("ttlMs") {
+        .None => return config.default_ttl_ms,
+        .Some(v) => {
+            if v.is_null() { return config.max_ttl_ms }
+            match v.as_u64() {
+                .Some(n) => n,
+                .None => 0,
+            }
+        },
+    }
+    if asked < config.min_ttl_ms { return config.min_ttl_ms }
+    if asked > config.max_ttl_ms { return config.max_ttl_ms }
+    asked
+}
+
+/// JSON with object keys sorted and no whitespace: what two equal arguments both write.
+pub fn mcp.canonical_json(v: std.json.Value) -> str {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            let order: Vec<u64> = []
+            for i in 0..keys.len() { order.push(i) }
+            order.sort_by { (a: u64, b: u64) -> std.Ordering => keys.get(a).cmp(keys.get(b)) }
+            let parts: Vec<str> = []
+            for i in order { parts.push("${std.json.encode(keys.get(i))}:${mcp.canonical_json(values.get(i))}") }
+            "{${std.text.join(parts, ",")}}"
+        },
+        std.json.Value.List { .. } => {
+            let parts: Vec<str> = []
+            for i in 0..v.len() { parts.push(mcp.canonical_json(v.at_view(i) ?? std.json.Value.Null)) }
+            "[${std.text.join(parts, ",")}]"
+        },
+        _ => v.encode(),
+    }
+}
+
+/// The subscription id: deterministic over the owner, URL, event name and arguments.
+pub fn mcp.webhook_id(owner: str, url: str, name: str, arguments: std.json.Value) -> str {
+    let key = "${std.json.encode(owner)}\n${std.json.encode(url)}\n${std.json.encode(name)}\n${mcp.canonical_json(arguments)}"
+    let digest = std.crypto.sha256(std.bytes.of_str(key).view_of())
+    "sub_${std.enc.hex_32(digest)[0..32]}"
+}
+
+/// The `webhook-signature` header: `v1,` and the base64 HMAC-SHA256 of `id.timestamp.body` with
+/// each secret, space-separated.
+pub fn mcp.webhook_signature(secrets: Vec<Vec<u8>>, id: str, timestamp: u64, body: str) -> str {
+    let signed = std.bytes.of_str("${id}.${timestamp}.${body}")
+    let parts: Vec<str> = []
+    for s in secrets {
+        let mac = std.crypto.hmac_sha256(s.view_of(), signed.view_of())
+        parts.push("v1,${std.enc.base64_str(mac.to_vec().view_of(), .Standard)}")
+    }
+    std.text.join(parts, " ")
+}
+
+/// A random token, base64url without padding.
+priv fn mcp.random_token(bytes: u64) -> str needs { std.sys.Random } {
+    let raw = std.sys.Random.bytes(bytes) ?? [0u8; 32].to_vec()
+    std.enc.base64_str(raw.view_of(), .UrlNoPad)
+}
+
+priv fn mcp.pre_verified(config: mcp.WebhookConfig, url: str) -> bool {
+    for p in config.pre_verified {
+        if url.starts_with(p) { return true }
+    }
+    false
+}
+
+/// The message delivering event `o`.
+priv fn mcp.event_message(o: mcp.EventOccurrence) -> Outgoing needs { std.sys.Random } {
+    let body = mcp.occurrence_json(o, true)
+    if body.len() > mcp.WEBHOOK_MAX_BODY {
+        // Too large to send: the client learns of the skipped event as a gap.
+        return Outgoing { kind: "gap", body: "{\"type\":\"gap\",\"cursor\":${mcp.cursor_json(o.cursor)}}", webhook_id: "msg_gap_${mcp.random_token(18)}", cursor: o.cursor.clone() }
+    }
+    Outgoing { kind: "event", body, webhook_id: "msg_${mcp.random_token(18)}", cursor: o.cursor.clone() }
+}
+
+/// `deliveryStatus` of a refreshed subscription; `active` is what it was before the refresh.
+priv fn mcp.delivery_status(h: Hook, active: bool) -> str {
+    let last = if h.last_delivery_at.is_empty() { "null" } else { std.json.encode(h.last_delivery_at) }
+    let error = if h.last_error.is_empty() { "null" } else { std.json.encode(h.last_error) }
+    let out = "{\"active\":${active},\"lastDeliveryAt\":${last},\"lastError\":${error}"
+    if !h.failed_since.is_empty() { out.push(",\"failedSince\":${std.json.encode(h.failed_since)}") }
+    out.push("}")
+    out
+}
+
+/// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
+/// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
+priv fn mcp.handshake(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
+    let host = mcp.url_host(url)
+    let now = mcp.wall_ms()
+    let allowed = std.sync.Shared.with_mutex(state) { mut s =>
+        let recent: Vec<u64> = []
+        for t in s.verifications.get(host) ?? [] {
+            if t + 60_000 > now { recent.push(t) }
+        }
+        let ok = recent.len() < config.verifications_per_host
+        if ok { recent.push(now) }
+        s.verifications.insert(host.clone(), recent)
+        ok
+    }
+    if !allowed { fail mcp.EventError.ResourceExhausted { limit: "verificationsPerHost", max: config.verifications_per_host }.rpc() }
+    let challenge = mcp.random_token(32)
+    let body = "{\"type\":\"verification\",\"challenge\":${std.json.encode(challenge)}}"
+    let outcome = mcp.post_webhook(config, url, id, [secret.clone()], "msg_verification_${mcp.random_token(18)}", body)
+    let reason = match outcome {
+        .Accepted { body } => {
+            let echoed = ((try std.json.Value.parse(body)).ok() ?? std.json.Value.Null).get_view("challenge") ?? std.json.Value.Null
+            let got = echoed.as_str() ?? ""
+            if std.crypto.ct_eq(std.bytes.of_str(got).view_of(), std.bytes.of_str(challenge).view_of()) { return }
+            "challenge_failed"
+        },
+        .Refused { .. } => "http_4xx",
+        .Failed { reason } => reason,
+    }
+    fail mcp.RpcError { code: mcp.CALLBACK_ENDPOINT_ERROR, message: "CallbackEndpointError", data: "{\"reason\":${std.json.encode(reason)}}" }
+}
+
+/// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
+/// target's address checked at connection time.
+priv fn mcp.post_webhook(config: mcp.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let timestamp = mcp.wall_ms() / 1_000
+    let t = config.delivery_timeout_ms
+    let req = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    let headers = [
+        ("Content-Type", "application/json"),
+        ("webhook-id", webhook_id.clone()),
+        ("webhook-timestamp", "${timestamp}"),
+        ("webhook-signature", mcp.webhook_signature(secrets, webhook_id, timestamp, body)),
+        ("X-MCP-Subscription-Id", id.clone()),
+    ]
+    for (n, v) in headers {
+        req = (try req.clone().with_header(n, v)).ok() ?? req
+    }
+    let stream_config = http.StreamConfig { allow_http: config.allow_http, allow_private_ips: config.allow_private, max_body_bytes: .Some(65_536) }
+    let got = provide { http.tls.Live, http.DnsLookup } {
+        try {
+            let s = http.HttpStream.open(req, stream_config)?
+            defer http.HttpStream.close(move s)
+            let answer: Vec<u8> = (try s.read_all_bytes()).ok() ?? []
+            (s.status(), std.text.from_utf8_lossy(answer.view_of()))
+        }
+    }
+    match got {
+        .Ok((status, text)) => {
+            if status >= 200 && status < 300 { return .Accepted { body: text } }
+            if status == 410 || status == 413 { return .Refused { status } }
+            if status >= 500 { return .Failed { reason: "http_5xx" } }
+            .Failed { reason: "http_4xx" }
+        },
+        .Err(e) => .Failed { reason: mcp.failure_reason(e) },
+    }
+}
+
+/// The SEP-3415 category of a failed POST.
+priv fn mcp.failure_reason(e: http.ClientError) -> str {
+    match e {
+        .Request { kind, .. } => match kind {
+            .Timeout { .. } => "timeout",
+            .Tls { .. } => "tls_error",
+            _ => "connection_refused",
+        },
+        .Response { status, .. } => if status >= 500 { "http_5xx" } else { "http_4xx" },
+    }
+}
+
+/// Takes the next due piece of work, marking its subscription busy, and ends subscriptions that
+/// expired.
+priv fn mcp.take_job(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>) -> Option<HookJob> needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let wall = mcp.wall_ms()
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let expired: Vec<str> = []
+        let picked: Option<str> = .None
+        for k in s.hooks.keys_view() {
+            let .Some(h) = s.hooks.get_view(k) else { continue }
+            if wall >= h.refresh_before {
+                if !h.busy { expired.push(k.clone()) }
+                continue
+            }
+            if h.busy || picked.is_some() { continue }
+            if !h.queue.is_empty() {
+                let head = h.queue[0].clone()
+                let due = if h.active { head.next_at <= now } else { h.probe_at <= now }
+                if due { picked = .Some(k.clone()) }
+            } else if h.next_check <= now {
+                picked = .Some(k.clone())
+            }
+        }
+        for k in expired { let _ = s.hooks.remove(k) }
+        let .Some(id) = picked else { return Option<HookJob>.None }
+        let .Some(h) = s.hooks.remove(id) else { return Option<HookJob>.None }
+        h.busy = true
+        let job = if h.queue.is_empty() {
+            HookJob.Check { id: id.clone(), generation: h.generation, name: h.name.clone(), arguments: h.arguments.clone(), principal: h.principal.clone(), position: h.position.clone() }
+        } else {
+            let secrets: Vec<Vec<u8>> = [h.secret.clone()]
+            if !h.previous.is_empty() && h.previous_until > wall { secrets.push(h.previous.clone()) }
+            HookJob.Post { id: id.clone(), generation: h.generation, url: h.url.clone(), secrets, message: h.queue[0].clone() }
+        }
+        s.hooks.insert(id.clone(), h)
+        Option<HookJob>.Some(job)
+    }
+}
+
+/// Checks a subscription's event type and queues what it found.
+priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str>) needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let got = try mcp.read_events(mcp.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone() })
+    let ended = std.sync.Shared.with_mutex(state) { mut s =>
+        let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None }
+        if h.generation != generation {
+            s.hooks.insert(id.clone(), h)
+            return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None
+        }
+        h.busy = false
+        let now = std.sys.Clock.now()
+        match got {
+            .Ok(r) => {
+                if r.truncated {
+                    h.queue.push(Outgoing { kind: "gap", body: "{\"type\":\"gap\",\"cursor\":${mcp.cursor_json(r.start)}}", webhook_id: "msg_gap_${mcp.random_token(18)}", cursor: r.start.clone() })
+                }
+                for o in r.events { h.queue.push(mcp.event_message(o)) }
+                h.position = r.end.clone()
+                // Nothing to deliver: the watermark is the position read up to.
+                if h.queue.is_empty() { h.watermark = r.end.clone() }
+                h.next_check = if r.has_more { now } else { now + h.check_ms * 1_000_000 }
+            },
+            .Err(e) => {
+                if !e.recoverable() {
+                    // The subscription ends, then the endpoint is told.
+                    return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.Some((h.url.clone(), [h.secret.clone()], e.rpc()))
+                }
+                h.next_check = now + h.check_ms * 1_000_000
+            },
+        }
+        s.hooks.insert(id.clone(), h)
+        Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None
+    }
+    if ended is .Some((url, secrets, e)) {
+        let data = if e.data.is_empty() { "" } else { ",\"data\":${e.data}" }
+        let body = "{\"type\":\"terminated\",\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}${data}}}"
+        let _ = mcp.post_webhook(config, url, id, secrets, "msg_terminated_${mcp.random_token(18)}", body)
+    }
+}
+
+/// POSTs a subscription's next message and records how it went.
+priv fn mcp.run_post(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let outcome = mcp.post_webhook(config, url, id, secrets, message.webhook_id, message.body)
+    let wall = mcp.wall_ms()
+    std.sync.Shared.with_mutex(state) { mut s =>
+        let .Some(h) = s.hooks.remove(id) else { return }
+        if h.generation != generation || h.queue.is_empty() {
+            s.hooks.insert(id.clone(), h)
+            return
+        }
+        h.busy = false
+        let now = std.sys.Clock.now()
+        let ok = outcome is .Accepted { .. }
+        // A refused message counts as answered: the endpoint is there.
+        h.recent.push((wall, ok || outcome is .Refused { .. }))
+        let window: Vec<(u64, bool)> = []
+        for (t, good) in h.recent {
+            if t + config.suspend_window_ms > wall { window.push((t, good)) }
+        }
+        h.recent = window
+        let done = match outcome {
+            .Accepted { .. } => {
+                h.active = true
+                h.last_delivery_at = mcp.rfc3339_ms(wall)
+                h.last_error = ""
+                h.failed_since = ""
+                true
+            },
+            .Refused { .. } => true,
+            .Failed { reason } => {
+                h.last_error = reason.clone()
+                if h.failed_since.is_empty() { h.failed_since = mcp.rfc3339_ms(wall) }
+                let head = h.queue[0].clone()
+                if !h.active {
+                    // A failed probe: wait for the next one, without using up the retries.
+                    h.probe_at = now + config.probe_after_ms * 1_000_000
+                    false
+                } else if head.attempts < config.retry_delays_ms.len() {
+                    head.next_at = now + config.retry_delays_ms[head.attempts] * 1_000_000
+                    head.attempts += 1
+                    h.queue[0] = head
+                    false
+                } else {
+                    true
+                }
+            },
+        }
+        if done {
+            h.watermark = h.queue[0].cursor.clone()
+            let rest: Vec<Outgoing> = []
+            for i in 1..h.queue.len() { rest.push(h.queue[i].clone()) }
+            h.queue = rest
+            if h.queue.is_empty() && h.position.is_some() { h.watermark = h.position.clone() }
+        }
+        // Suspend an endpoint that keeps failing.
+        let failures = 0u64
+        for (_, good) in h.recent {
+            if !good { failures += 1 }
+        }
+        let total = h.recent.len()
+        if h.active && total >= config.suspend_min_attempts && failures * 100 >= total * config.suspend_failure_pct {
+            h.active = false
+            h.probe_at = now + config.probe_after_ms * 1_000_000
+        }
+        s.hooks.insert(id.clone(), h)
+    }
+}

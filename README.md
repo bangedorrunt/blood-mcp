@@ -52,7 +52,7 @@ pub layer readme.Greeter.Live: readme.Greeter {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         mcp.serve_stdio(mcp.Server { info: mcp.Implementation { name: "greeter", version: "1.0.0" } }, 4)
     }
     0

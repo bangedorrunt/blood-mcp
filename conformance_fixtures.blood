@@ -389,7 +389,7 @@ pub fn mcp.conformance.skills() -> Vec<mcp.Skill> fails { mcp.SkillError } {
 /// can be pointed at them directly: `npx @modelcontextprotocol/conformance server --url
 /// http://localhost:3000/mcp ...`. Build with `blood build mcp.conformance.main`.
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let port = std.num.parse_u64(std.sys.Env.var("PORT") ?? "3000") ?? 3000
         let r = try {
             let listener = mcp.listen_local(port.to_u16())?

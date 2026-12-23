@@ -35,7 +35,7 @@ test "modern: _meta must name the version and the client's capabilities" {
 }
 
 test "modern: discover, envelopes and caching hints" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let d = result_of_modern("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"server/discover\",\"params\":{${META}}}")?
         assert d.get("supportedVersions")?.at(0)?.as_str() == .Some("2026-07-28")
         assert d.get("resultType")?.as_str() == .Some("complete")
@@ -50,7 +50,7 @@ test "modern: discover, envelopes and caching hints" {
 }
 
 test "modern: removed and unknown methods are 404 / -32601" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         for m in ["initialize", "ping", "logging/setLevel", "resources/subscribe", "nope/nope"] {
             let r = modern("{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"${m}\",\"params\":{${META}}}")?
             assert r.status == 404
@@ -60,7 +60,7 @@ test "modern: removed and unknown methods are 404 / -32601" {
 }
 
 test "modern: a missing resource is -32602 with its URI" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = modern("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://nope\",${META}}}")?
         assert r.body.contains("\"code\":-32602")
         assert r.body.contains("\"data\":{\"uri\":\"test://nope\"}")
@@ -68,7 +68,7 @@ test "modern: a missing resource is -32602 with its URI" {
 }
 
 test "modern: input the client didn't declare is -32021 with HTTP 400" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = modern("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"test_missing_capability\",${META}}}")?
         assert r.status == 400
         assert r.body.contains("\"code\":-32021")
@@ -77,7 +77,7 @@ test "modern: input the client didn't declare is -32021 with HTTP 400" {
 }
 
 test "modern: MRTR asks, then answers on the retry with the signed state" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"elicitation\":{}}}"
         let first = result_of_modern("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"tools/call\",\"params\":{\"name\":\"test_input_required_result_request_state\",${meta}}}")?
         assert first.get("resultType")?.as_str() == .Some("input_required")
@@ -131,7 +131,7 @@ test "modern: x-mcp-header annotations are found along properties" {
 }
 
 test "modern: a listen stream is acknowledged first and gets only what it asked for" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let stream = mcp.Sessions.open_stream("", .Detached)
         let caps = std.json.Value.parse(mcp.capabilities(mcp.conformance.server()))?
         let asked = std.json.Value.parse("{\"promptsListChanged\":true,\"resourceSubscriptions\":[\"test://watched-resource\"]}")?
@@ -149,7 +149,7 @@ test "modern: a listen stream is acknowledged first and gets only what it asked 
 }
 
 test "legacy: a cancelled request gets no response" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         mcp.Sessions.open("s")
         let _ = mcp.handle(mcp.conformance.server(), "s", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":11}}")?)
         let reply = mcp.handle(mcp.conformance.server(), "s", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":11,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\"}}")?)
@@ -174,7 +174,7 @@ priv fn task_call(id: u64, method: str, params: str) -> (mcp.ModernReply, str) n
 }
 
 test "tasks: a task-augmented call answers early, then tasks/get has its result" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         // The CreateTaskResult went to the stream's sink, so there's nothing left to answer.
         let (started, id) = task_call(1, "tools/call", "\"name\":\"slow_compute\",\"arguments\":{\"seconds\":0},")?
         assert started.status == 0
@@ -188,7 +188,7 @@ test "tasks: a task-augmented call answers early, then tasks/get has its result"
 }
 
 test "tasks: a tool that requires a task refuses a client without the extension" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = modern("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"failing_job\",${META}}}")?
         assert r.status == 400
         assert r.body.contains("\"code\":-32021")

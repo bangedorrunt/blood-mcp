@@ -52,7 +52,7 @@ pub struct mcp.Incoming {
 }
 
 /// Everything a server needs while it answers.
-pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Events, mcp.Sessions, std.sys.Clock, std.sys.Random }
+pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Events, mcp.Webhooks, mcp.Sessions, std.sys.Clock, std.sys.Random }
 
 /// Parses one JSON-RPC message. Fails `PARSE_ERROR` for text that isn't JSON and
 /// `INVALID_REQUEST` for JSON that isn't a JSON-RPC 2.0 message. Batches aren't part of MCP

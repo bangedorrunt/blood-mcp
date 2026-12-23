@@ -88,7 +88,7 @@ test "skills: a directory read lists direct children, subdirectories as inode/di
 }
 
 test "skills: skills/get answers a served skill and -32602 for any other URI" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let got = result_of_modern("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"skills/get\",\"params\":{\"uri\":\"skill://local-greeting/SKILL.md\",${META}}}")?
         assert got.get("skill")?.get("frontmatter")?.get("license")?.as_str() == .Some("MIT")
         assert got.get("resultType")?.as_str() == .Some("complete")

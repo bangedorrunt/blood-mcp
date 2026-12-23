@@ -55,7 +55,7 @@ priv fn header_line(e: Exchanged, name: str) -> str {
 }
 
 test "auth: the protected resource metadata is served at its well-known paths" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let (scoped, root) = with_auth_server { port =>
             (exchange(port, "GET /.well-known/oauth-protected-resource/mcp HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n"), exchange(port, "GET /.well-known/oauth-protected-resource HTTP/1.1\r\nHost: localhost:${port}\r\nConnection: close\r\n\r\n"))
         }?
@@ -68,7 +68,7 @@ test "auth: the protected resource metadata is served at its well-known paths" {
 }
 
 test "auth: a request without a good token is challenged" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let results = with_auth_server { port =>
             [
                 post(port, ACCEPT_BOTH, INIT),
@@ -94,7 +94,7 @@ test "auth: a request without a good token is challenged" {
 }
 
 test "auth: a good token reaches the handler, and a session stays with its principal" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static(auth_tokens()), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
         let (init, mine, theirs, modern) = with_auth_server { port =>
             let init = post(port, bearer("good"), INIT)
@@ -170,14 +170,14 @@ test "auth: an introspecting server accepts active tokens and refuses the rest" 
             let as_server = fork { serve_introspection(as_listener) }
             defer std.tasks.Task.cancel(move as_server)
             let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
-            let ok = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(good_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+            let ok = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(good_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
                 try with_auth_server { port =>
                     let init = post(port, bearer("good"), INIT)
                     let session = "Mcp-Session-Id: ${session_of(init)}\r\n"
                     (init.status, post(port, "${bearer("good")}${session}", call), post(port, bearer("stale"), INIT).status)
                 }
             }
-            let refused = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(wrong_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+            let refused = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(wrong_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
                 try with_auth_server { port => post(port, bearer("good"), INIT).status }
             }
             (ok, refused)
@@ -206,7 +206,7 @@ priv fn issuer_keys() -> Vec<jose.Jwk> {
 }
 
 test "auth: a JWT verifier accepts the issuer's tokens for this resource and refuses the rest" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, jose.KeySet.Static(issuer_keys()), mcp.TokenVerifier.Jwt(mcp.JwtConfig { issuer: "https://as.example", typ: "at+jwt" }), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, jose.KeySet.Static(issuer_keys()), mcp.TokenVerifier.Jwt(mcp.JwtConfig { issuer: "https://as.example", typ: "at+jwt" }), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let good = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/mcp\",\"scope\":\"mcp:read\",\"exp\":4000000000}")?
         let other_aud = issued(ISSUER_KEY, "{\"iss\":\"https://as.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/other\",\"scope\":\"mcp:read\",\"exp\":4000000000}")?
         let other_iss = issued(ISSUER_KEY, "{\"iss\":\"https://evil.example\",\"sub\":\"ada\",\"aud\":\"http://localhost/mcp\",\"scope\":\"mcp:read\",\"exp\":4000000000}")?

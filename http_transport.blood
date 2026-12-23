@@ -42,7 +42,11 @@ pub fn mcp.serve_http_auth(server: mcp.Server, config: mcp.HttpConfig, auth: mcp
 priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let raw = listener.borrow().raw_fd()
-    let _ = std.tasks.run_workers(config.workers) { _ => mcp.accept_loop(server, config, auth, raw) }
+    // Webhook deliveries run on workers of their own beside the connections.
+    let webhook_workers = mcp.Webhooks.workers()
+    let _ = std.tasks.run_workers(config.workers + webhook_workers) { i =>
+        if i < config.workers { mcp.accept_loop(server, config, auth, raw) } else { mcp.deliver_webhooks() }
+    }
 }
 
 /// A parsed request: the head's fields this transport reads, and the body.

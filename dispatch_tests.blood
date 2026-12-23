@@ -26,7 +26,7 @@ test "parse refuses what isn't JSON-RPC 2.0" {
 }
 
 test "initialize negotiates the version and advertises what the layers offer" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         mcp.Sessions.open("s")
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"sampling\":{}},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
         assert r.get("protocolVersion")?.as_str() == .Some("2025-06-18")
@@ -42,14 +42,14 @@ test "initialize negotiates the version and advertises what the layers offer" {
 }
 
 test "initialize answers an unknown version with the latest" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
         assert r.get("protocolVersion")?.as_str() == .Some("2025-11-25")
     }
 }
 
 test "a server with no tools doesn't advertise tools" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let caps = std.json.Value.parse(mcp.capabilities(mcp.Server { info: mcp.Implementation { name: "bare", version: "1" } }))?
         assert caps.get_view("tools").is_none()
         assert caps.get_view("resources").is_none()
@@ -59,7 +59,7 @@ test "a server with no tools doesn't advertise tools" {
 }
 
 test "tools/call returns content, and a tool failure as isError" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let ok = result_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\",\"arguments\":{}}}")?
         assert ok.encode() == "{\"content\":[{\"type\":\"text\",\"text\":\"This is a simple text response for testing.\"}]}"
         let err = result_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"test_error_handling\"}}")?
@@ -68,7 +68,7 @@ test "tools/call returns content, and a tool failure as isError" {
 }
 
 test "an unknown tool and an unknown method are protocol errors" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let tool = call("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}")?
         assert tool == "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"unknown tool nope\"}}"
         let method = call("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"nope/nope\"}")?
@@ -77,7 +77,7 @@ test "an unknown tool and an unknown method are protocol errors" {
 }
 
 test "resources read text, templates and binary, and refuse unknown URIs" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let t = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://template/42/data\"}}")?
         assert t.get("contents")?.at(0)?.get("text")?.as_str() == .Some("{\"id\":\"42\",\"templateTest\":true,\"data\":\"Data for ID: 42\"}")
         let b = result_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://static-binary\"}}")?
@@ -88,21 +88,21 @@ test "resources read text, templates and binary, and refuse unknown URIs" {
 }
 
 test "prompts get with arguments" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"test_prompt_with_arguments\",\"arguments\":{\"arg1\":\"a\",\"arg2\":\"b\"}}}")?
         assert r.encode() == "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Arguments received: arg1=a, arg2=b\"}}]}"
     }
 }
 
 test "completion/complete filters by prefix" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"completion/complete\",\"params\":{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"test_prompt_with_arguments\"},\"argument\":{\"name\":\"arg1\",\"value\":\"par\"}}}")?
         assert r.encode() == "{\"completion\":{\"values\":[\"paris\",\"park\",\"party\"],\"total\":3,\"hasMore\":false}}"
     }
 }
 
 test "logging/setLevel filters later log messages" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         mcp.Sessions.open("s")
         let stream = mcp.Sessions.open_stream("s", .Detached)
         let ctx = mcp.Ctx { session: "s", stream }
@@ -130,7 +130,7 @@ test "progress goes out only when the client asked for it" {
 }
 
 test "a client's response reaches the waiting request" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         mcp.Sessions.open("s")
         mcp.Sessions.set_client("s", "2025-11-25", "{\"sampling\":{}}")
         let stream = mcp.Sessions.open_stream("s", .Detached)

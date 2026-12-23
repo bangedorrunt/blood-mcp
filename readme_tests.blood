@@ -72,7 +72,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "readme: a derived service's operations are tools" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\",\"excited\":true}}}")
@@ -84,7 +84,7 @@ test "readme: a derived service's operations are tools" {
 }
 
 test "readme: the greeter answers over stdio" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\"}}}")
         mcp.serve_stdio(greeter(), 4)
@@ -94,7 +94,7 @@ test "readme: the greeter answers over stdio" {
 }
 
 test "readme: bad arguments are a protocol error and a tool failure is a result" {
-    provide { std.sys.Host, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let bad = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{}}}")?)
         assert bad.contains("\"code\":-32602")
         let empty = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"\"}}}")?)
@@ -103,7 +103,7 @@ test "readme: bad arguments are a protocol error and a tool failure is a result"
 }
 
 test "readme: logging and progress reach the request's stream" {
-    provide { std.sys.Host, mcp.Sessions.Memory, SlowTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, SlowTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         mcp.Sessions.open("s")
         let stream = mcp.Sessions.open_stream("s", .Detached)
         let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"count\",\"_meta\":{\"progressToken\":7}}}"
@@ -117,14 +117,14 @@ test "readme: logging and progress reach the request's stream" {
 }
 
 test "readme: resources list and read" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, Docs, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, Docs, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let read = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"docs://readme\"}}")?)
         assert read == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[{\"uri\":\"docs://readme\",\"mimeType\":\"text/markdown\",\"text\":\"# Hello\"}]}}"
     }
 }
 
 test "readme: the greeter serves Streamable HTTP" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -174,7 +174,7 @@ priv fn modern_call(server: mcp.Server, text: str) -> std.json.Value needs { mcp
 }
 
 test "readme: on 2026-07-28 elicit becomes an InputRequiredResult and the retry gets the answer" {
-    provide { std.sys.Host, mcp.Sessions.Memory, ConfirmTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, ConfirmTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let first = modern_call(greeter(), "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"confirm\",${MODERN_META}}}")?
         assert first.get("resultType")?.as_str() == .Some("input_required")
         assert first.get("inputRequests")?.get("elicitation")?.get("method")?.as_str() == .Some("elicitation/create")
@@ -199,7 +199,7 @@ priv layer ReportTools: mcp.Tools needs { std.sys.Clock } {
 }
 
 test "readme: a task-supporting tool runs as a task and tasks/get has its result" {
-    provide { std.sys.Host, mcp.Sessions.Memory, ReportTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, ReportTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let server = mcp.Server { info: mcp.Implementation { name: "reports", version: "1.0.0" }, tasks: true }
         let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}"
         let msg = mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"report\",${meta}}}")?
@@ -215,7 +215,7 @@ test "readme: a task-supporting tool runs as a task and tasks/get has its result
 }
 
 test "readme: a server publishes skills" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let skill = mcp.skill("skill://git-workflow", [
             mcp.SkillFile.text("SKILL.md", "---\nname: git-workflow\ndescription: Follow this team's Git conventions\n---\n\nBranch from main.\n"),
         ])?
@@ -237,7 +237,7 @@ priv fn greet_over(url: str, preferred: str) -> (str, str) needs { mcp.ClientIo 
 }
 
 test "readme: the client talks to the greeter on either revision" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
@@ -267,7 +267,7 @@ test "readme: an MCP Apps tool names its view, and the view carries its metadata
 }
 
 test "readme: a server that checks tokens challenges a request without one" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static([]), GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.TokenVerifier.Static([]), GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, mcp.Events.None, mcp.Webhooks.None } {
         let listener = mcp.listen_local(0)?
         defer std.sys.Net.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?

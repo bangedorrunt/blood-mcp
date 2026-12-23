@@ -18,7 +18,7 @@ priv fn now_tick() -> u64 needs { std.sys.Clock } {
 }
 
 test "events: server/discover declares the extension on 2026-07-28, initialize doesn't" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let d = ev_result("server/discover", "")?
         assert d.get("capabilities")?.get("extensions")?.get_view(mcp.EVENTS_EXTENSION).is_some()
         assert !mcp.capabilities(mcp.conformance.server()).contains(mcp.EVENTS_EXTENSION)
@@ -26,7 +26,7 @@ test "events: server/discover declares the extension on 2026-07-28, initialize d
 }
 
 test "events: events/list lists each type with its modes and schemas" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let r = ev_result("events/list", "")?
         assert r.get("resultType")?.as_str() == .Some("complete")
         let tick = r.get("events")?.at(0)?
@@ -41,7 +41,7 @@ test "events: events/list lists each type with its modes and schemas" {
 }
 
 test "events: a poll with no cursor starts from now; with one it reads what happened since" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let first = ev_result("events/poll", "\"name\":\"clock.tick\",\"arguments\":{},")?
         assert first.get("events")?.len() == 0
         assert first.get("nextPollMs")?.as_u64() == .Some(1_000)
@@ -68,7 +68,7 @@ test "events: a poll with no cursor starts from now; with one it reads what happ
 }
 
 test "events: maxAgeMs skips older events and says truncated" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let from = now_tick() - 100
         let r = ev_result("events/poll", "\"name\":\"clock.tick\",\"cursor\":\"${from}\",\"maxAgeMs\":2000,")?
         assert r.get("truncated")?.as_bool() == .Some(true)
@@ -77,7 +77,7 @@ test "events: maxAgeMs skips older events and says truncated" {
 }
 
 test "events: poll errors are SEP-3415's codes" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let unknown = ev_modern("events/poll", "\"name\":\"nope\",")?
         assert unknown.body.contains("\"code\":-32023")
         assert unknown.body.contains("\"data\":{\"kind\":\"event\"}")
@@ -96,7 +96,7 @@ test "events: poll errors are SEP-3415's codes" {
 }
 
 test "events: a server without event types has no events methods" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions, mcp.Events.None } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions, mcp.Events.None, mcp.Webhooks.None } {
         let r = ev_modern("events/list", "")?
         assert r.status == 404
         let d = ev_result("server/discover", "")?
@@ -148,7 +148,7 @@ priv fn method_of(v: std.json.Value) -> str {
 }
 
 test "events: a push stream confirms, delivers events and heartbeats, each tagged with its id" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let text = with_server { port =>
             stream_text(port, stream_request("clock.tick", "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":100},\"cursor\":null,\"heartbeatMs\":1000,"), 8)
         }?
@@ -179,7 +179,7 @@ test "events: a push stream confirms, delivers events and heartbeats, each tagge
 }
 
 test "events: a quiet push stream heartbeats with its cursor" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let text = with_server { port =>
             stream_text(port, stream_request("clock.tick", "\"name\":\"clock.tick\",\"arguments\":{\"every_ms\":3600000},\"heartbeatMs\":1000,"), 2)
         }?
@@ -192,7 +192,7 @@ test "events: a quiet push stream heartbeats with its cursor" {
 }
 
 test "events: an upstream failure is reported and the stream goes on; revoked access ends it" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (flaky, revoked) = with_server { port =>
             let a = stream_text(port, stream_request("test.flaky", "\"name\":\"test.flaky\","), 3)
             let b = stream_text(port, stream_request("test.revoked", "\"name\":\"test.revoked\","), 10)
@@ -215,7 +215,7 @@ test "events: an upstream failure is reported and the stream goes on; revoked ac
 }
 
 test "events: an invalid push subscription is answered at once, with no stream" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None } {
         let (unknown, missing_name, mismatch) = with_server { port =>
             (exchange(port, stream_request("nope", "\"name\":\"nope\",")),
              exchange(port, stream_request("", "\"name\":\"clock.tick\",")),
