@@ -58,7 +58,7 @@ test "interop: the Python SDK client lists, calls, reads and gets prompts" {
         }
         if code != 0 { let _ = dbg(logs.stderr) }
         assert code == 0
-        assert logs.stdout == "server blood-mcp-conformance\ntools 14\ntext This is a simple text response for testing.\nerror True\nprompt Arguments received: arg1=a, arg2=b\nresource This is the content of the static text resource.\ndone\n"
+        assert logs.stdout == "server blood-mcp-conformance\ntools 28\ntext This is a simple text response for testing.\nerror True\nprompt Arguments received: arg1=a, arg2=b\nresource This is the content of the static text resource.\ndone\n"
     }
 }
 

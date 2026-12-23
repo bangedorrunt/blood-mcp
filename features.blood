@@ -8,6 +8,8 @@ namespace mcp
 pub struct mcp.RpcError {
     pub code: i64
     pub message: str
+    /// The error's `data`, as JSON text, or `""` for none.
+    pub data: str = ""
 }
 
 pub const mcp.PARSE_ERROR: i64 = -32700
@@ -15,11 +17,23 @@ pub const mcp.INVALID_REQUEST: i64 = -32600
 pub const mcp.METHOD_NOT_FOUND: i64 = -32601
 pub const mcp.INVALID_PARAMS: i64 = -32602
 pub const mcp.INTERNAL_ERROR: i64 = -32603
-/// `resources/read` for a URI the server doesn't have.
+/// `resources/read` for a URI the server doesn't have (2025-11-25; 2026-07-28 uses
+/// `INVALID_PARAMS` with the URI in `data`, and the server converts it).
 pub const mcp.RESOURCE_NOT_FOUND: i64 = -32002
+/// 2026-07-28: the HTTP headers don't match the body, or a required one is missing.
+pub const mcp.HEADER_MISMATCH: i64 = -32020
+/// 2026-07-28: answering needs a client capability the request didn't declare.
+pub const mcp.MISSING_REQUIRED_CLIENT_CAPABILITY: i64 = -32021
+/// 2026-07-28: the request's protocol version isn't one the server supports.
+pub const mcp.UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022
 
 pub fn mcp.RpcError.invalid_params(message: str) -> mcp.RpcError {
     mcp.RpcError { code: mcp.INVALID_PARAMS, message: message.clone() }
+}
+
+/// The error for a `resources/read` of a URI the server doesn't have.
+pub fn mcp.RpcError.resource_not_found(uri: str) -> mcp.RpcError {
+    mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "Resource not found", data: "{\"uri\":${std.json.encode(uri)}}" }
 }
 
 pub fn mcp.RpcError.not_found(what: str) -> mcp.RpcError {
@@ -37,7 +51,7 @@ pub struct mcp.ToolError {
 /// `mcp.elicit` so their messages reach the client on the right stream.
 @derive(std.Show)
 pub struct mcp.Ctx {
-    /// The session (`""` without one).
+    /// The session (`""` without one, as on 2026-07-28).
     pub session: str
     /// The stream the request's messages go out on.
     pub stream: u64
@@ -45,6 +59,16 @@ pub struct mcp.Ctx {
     pub request_id: str = "null"
     /// `_meta.progressToken`, as JSON text, or `""` when the client didn't ask for progress.
     pub progress_token: str = ""
+    /// Whether the request is a stateless 2026-07-28 one. The fields below apply to those.
+    pub modern: bool = false
+    /// `_meta.io.modelcontextprotocol/clientCapabilities`, as JSON text.
+    pub client_capabilities: str = "{}"
+    /// `_meta.io.modelcontextprotocol/logLevel`, or `""`: then no log messages are sent.
+    pub log_level: str = ""
+    /// `inputResponses` of a retried request, as JSON text, or `""`.
+    pub input_responses: str = ""
+    /// The `requestState` the server issued in the previous round, verified, or `""`.
+    pub request_state: str = ""
 }
 
 pub shareable service mcp.Tools {
@@ -84,7 +108,7 @@ pub layer mcp.Resources.None: mcp.Resources {
     fn list() -> Vec<mcp.Resource> { [] }
     fn templates() -> Vec<mcp.ResourceTemplate> { [] }
     fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
-        fail mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "resource not found: ${uri}" }
+        fail mcp.RpcError.resource_not_found(uri)
     }
 }
 

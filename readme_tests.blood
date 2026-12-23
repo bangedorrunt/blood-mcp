@@ -69,7 +69,7 @@ priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
 }
 
 test "readme: a derived service's operations are tools" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\",\"excited\":true}}}")
@@ -81,7 +81,7 @@ test "readme: a derived service's operations are tools" {
 }
 
 test "readme: the greeter answers over stdio" {
-    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Random.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
         feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
         feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\"}}}")
         mcp.serve_stdio(greeter(), 4)

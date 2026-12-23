@@ -1,0 +1,202 @@
+/// Streamable HTTP for 2026-07-28 requests: header validation (SEP-2243), JSON or SSE answers,
+/// and `subscriptions/listen` streams.
+namespace mcp
+
+const SSE_HEAD: str = "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nX-Accel-Buffering: no\r\nConnection: close\r\n"
+
+/// Answers a 2026-07-28 POST. Answers whether the connection may serve another request.
+priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, msg: mcp.Incoming) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if msg.kind is .Response {
+        write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a 2026-07-28 client sends no responses" }, "")
+        return req.keep_alive
+    }
+    if msg.kind is .Notification {
+        mcp.notified("", msg.method, msg.params)
+        write_response(fd, 202, "", "", "")
+        return req.keep_alive
+    }
+    let checked = try mcp.check_modern(req, msg)
+    let meta = match checked {
+        .Ok(m) => m,
+        .Err(e) => {
+            write_response(fd, if e.code == mcp.METHOD_NOT_FOUND { 404 } else { 400 }, "application/json", mcp.error_response(msg.id, e), "")
+            return req.keep_alive
+        },
+    }
+    if msg.method == "subscriptions/listen" {
+        mcp.listen(server, fd, msg)
+        return false
+    }
+    if streams_messages(msg.method) && (!mcp.progress_token(msg.params).is_empty() || !meta.log_level.is_empty()) {
+        write_head(fd, 200, SSE_HEAD)
+        let stream = mcp.Sessions.open_stream("", .Events(fd))
+        let reply = mcp.handle_modern(server, stream, msg, meta)
+        let _ = mcp.Sessions.emit(stream, reply.body)
+        mcp.Sessions.drop_stream(stream)
+        return false
+    }
+    let reply = mcp.handle_modern(server, 0, msg, meta)
+    write_response(fd, reply.status, "application/json", reply.body, "")
+    req.keep_alive
+}
+
+/// Checks a 2026-07-28 request's `_meta`, its version, and its headers against its body.
+priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming) -> mcp.RequestMeta needs { mcp.Tools } fails { mcp.RpcError } {
+    let meta = mcp.request_meta(msg)?
+    let header = header_of(req, "mcp-protocol-version") ?? fail mcp.mismatch("the MCP-Protocol-Version header is required")
+    if header != meta.version { fail mcp.mismatch("MCP-Protocol-Version header '${header}' does not match _meta protocolVersion '${meta.version}'") }
+    mcp.check_version(meta.version)?
+    let method = header_of(req, "mcp-method") ?? fail mcp.mismatch("the Mcp-Method header is required")
+    if method != msg.method { fail mcp.mismatch("Mcp-Method header '${method}' does not match body method '${msg.method}'") }
+    let name_field = if msg.method == "resources/read" { "uri" } else { "name" }
+    if msg.method == "tools/call" || msg.method == "prompts/get" || msg.method == "resources/read" {
+        let raw = header_of(req, "mcp-name") ?? fail mcp.mismatch("the Mcp-Name header is required for ${msg.method}")
+        let name = mcp.decode_header_value(raw) ?? fail mcp.mismatch("the Mcp-Name header is not valid")
+        let body_name = (msg.params.get_view(name_field) ?? std.json.Value.Null).as_str() ?? ""
+        if name != body_name { fail mcp.mismatch("Mcp-Name header '${name}' does not match body value '${body_name}'") }
+        if msg.method == "tools/call" { mcp.check_param_headers(req, body_name, msg.params.get("arguments") ?? std.json.Value.Null)? }
+    }
+    meta
+}
+
+priv fn mcp.mismatch(message: str) -> mcp.RpcError {
+    mcp.RpcError { code: mcp.HEADER_MISMATCH, message: "Header mismatch: ${message}" }
+}
+
+/// A header value with the `=?base64?...?=` encoding undone, or `None` when it's malformed.
+pub fn mcp.decode_header_value(value: str) -> Option<str> {
+    if !(value.starts_with("=?base64?") && value.ends_with("?=")) { return .Some(value.clone()) }
+    if value.len() < 11 { return .None }
+    let inner = value[9..value.len() - 2]
+    let bytes = (try std.enc.base64_decode_vec(std.bytes.of_str(inner).view_of(), .Standard)).ok() ?? return .None
+    (try std.text.from_utf8(bytes)).ok()
+}
+
+/// A header value for `text`: as is when it's plain visible ASCII, else `=?base64?...?=`.
+pub fn mcp.encode_header_value(text: str) -> str {
+    let plain = !text.is_empty() && !(text.starts_with("=?base64?") && text.ends_with("?="))
+        && text.byte(0) != ' ' && text.byte(text.len() - 1) != ' '
+    let safe = plain && {
+        let ok = true
+        for i in 0..text.len() {
+            let b = text.byte(i)
+            if b < 0x20 || b > 0x7e { ok = false }
+        }
+        ok
+    }
+    if safe { return text.clone() }
+    "=?base64?${std.enc.base64_str(std.bytes.of_str(text).view_of(), .Standard)}?="
+}
+
+/// The `x-mcp-header` annotations of a tool's input schema: each property path and its header
+/// name. Only chains of `properties` count.
+pub fn mcp.header_params(schema: std.json.Value) -> Vec<(Vec<str>, str)> {
+    let out: Vec<(Vec<str>, str)> = []
+    mcp.collect_header_params(schema, [], mut out, 0)
+    out
+}
+
+priv fn mcp.collect_header_params(schema: std.json.Value, path: Vec<str>, mut out: Vec<(Vec<str>, str)>, depth: u64) {
+    if depth > 16 { return }
+    let .Some(props) = schema.get_view("properties") else { return }
+    let std.json.Value.Object { keys, values } = props else { return }
+    for i in 0..keys.len() {
+        let p = path.clone()
+        p.push(keys.get(i).clone())
+        let prop = values.get(i)
+        if (prop.get_view("x-mcp-header") ?? std.json.Value.Null).as_str() is .Some(h) { out.push((p.clone(), h)) }
+        mcp.collect_header_params(prop, p, mut out, depth + 1)
+    }
+}
+
+/// The value at `path` in `args`, or `Null`.
+priv fn mcp.value_at(args: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let cur = args.clone()
+    for k in path {
+        cur = cur.get(k) ?? return std.json.Value.Null
+    }
+    cur
+}
+
+/// Checks the `Mcp-Param-*` headers of a `tools/call` against the arguments they mirror.
+priv fn mcp.check_param_headers(req: HttpRequest, tool: str, args: std.json.Value) needs { mcp.Tools } fails { mcp.RpcError } {
+    let schema_text = for t in mcp.Tools.list() {
+        if t.name == tool { break t.input_schema.clone() }
+    } else { return }
+    let schema = std.json.Value.parse(schema_text) ?? return
+    for (path, name) in mcp.header_params(schema) {
+        let v = mcp.value_at(args, path)
+        if v.is_null() { continue }
+        let header = "mcp-param-${name.lower()}"
+        let raw = header_of(req, header) ?? fail mcp.mismatch("the Mcp-Param-${name} header is required: its argument is in the body")
+        let got = mcp.decode_header_value(raw) ?? fail mcp.mismatch("the Mcp-Param-${name} header is not valid")
+        let ok = match v {
+            std.json.Value.Str { value } => got == value,
+            std.json.Value.Bool { value } => got == (if value { "true" } else { "false" }),
+            std.json.Value.Number { .. } => {
+                let want = v.as_f64() ?? 0.0
+                let have = std.num.parse_f64(got) ?? (want + 1.0)
+                want == have
+            },
+            _ => false,
+        }
+        if !ok { fail mcp.mismatch("the Mcp-Param-${name} header does not match its argument") }
+    }
+}
+
+/// Serves a `subscriptions/listen` stream until the client goes away.
+priv fn mcp.listen(server: mcp.Server, fd: i32, msg: mcp.Incoming) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
+    let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
+    let filter = mcp.agreed_filter(server, asked, caps)
+    write_head(fd, 200, SSE_HEAD)
+    let stream = mcp.Sessions.open_stream("", .Events(fd))
+    let ack = "{\"notifications\":${mcp.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
+    let _ = mcp.Sessions.emit(stream, mcp.notification("notifications/subscriptions/acknowledged", ack))
+    mcp.Sessions.add_listener(stream, msg.id, filter)
+    let last_ping = std.sys.Clock.now()
+    loop {
+        if std.tasks.scope_cancelled() || peer_closed(fd) { break }
+        if std.sys.Clock.now() - last_ping > 15_000_000_000 {
+            if !write_raw(fd, ":\r\n\r\n") { break }
+            last_ping = std.sys.Clock.now()
+        }
+        let _ = wait_readable(fd, 250)
+    }
+    mcp.Sessions.drop_stream(stream)
+}
+
+/// The part of the requested filter this server honors.
+pub fn mcp.agreed_filter(server: mcp.Server, asked: std.json.Value, caps: std.json.Value) -> mcp.ListenFilter {
+    let uris: Vec<str> = []
+    if caps.get_view("resources").is_some() {
+        if asked.get_view("resourceSubscriptions") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) && item.as_str() is .Some(u) { uris.push(u) }
+            }
+        }
+    }
+    mcp.ListenFilter {
+        tools: server.list_changed && caps.get_view("tools").is_some() && mcp.flag(asked, "toolsListChanged"),
+        prompts: server.list_changed && caps.get_view("prompts").is_some() && mcp.flag(asked, "promptsListChanged"),
+        resources: server.list_changed && caps.get_view("resources").is_some() && mcp.flag(asked, "resourcesListChanged"),
+        resource_uris: uris,
+    }
+}
+
+priv fn mcp.flag(v: std.json.Value, key: str) -> bool {
+    (v.get_view(key) ?? std.json.Value.Null).as_bool() ?? false
+}
+
+/// `filter` as a `SubscriptionFilter` object.
+pub fn mcp.filter_json(filter: mcp.ListenFilter) -> str {
+    let parts: Vec<str> = []
+    if filter.tools { parts.push("\"toolsListChanged\":true") }
+    if filter.prompts { parts.push("\"promptsListChanged\":true") }
+    if filter.resources { parts.push("\"resourcesListChanged\":true") }
+    if !filter.resource_uris.is_empty() {
+        let list = filter.resource_uris.map { u => std.json.encode(u) }
+        parts.push("\"resourceSubscriptions\":[${std.text.join(list, ",")}]")
+    }
+    "{${std.text.join(parts, ",")}}"
+}

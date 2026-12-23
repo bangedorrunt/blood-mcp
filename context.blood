@@ -12,8 +12,17 @@ pub fn mcp.notification(method: str, params: str) -> str {
 
 /// Sends a `notifications/message` log entry to the client, unless the session's level (set by
 /// `logging/setLevel`) is above `level`.
+///
+/// On 2026-07-28 the level comes from the request's `_meta.io.modelcontextprotocol/logLevel`,
+/// and a request without one gets no log messages.
 pub fn mcp.log(ctx: mcp.Ctx, level: mcp.LogLevel, message: str) needs { mcp.Sessions } {
-    if level.rank() < mcp.Sessions.log_level(ctx.session).rank() { return }
+    let min = if ctx.modern {
+        if ctx.log_level.is_empty() { return }
+        std.json.decode<mcp.LogLevel>(std.json.encode(ctx.log_level)) ?? mcp.LogLevel.Emergency
+    } else {
+        mcp.Sessions.log_level(ctx.session)
+    }
+    if level.rank() < min.rank() { return }
     let params = "{\"level\":${std.json.encode(level)},\"data\":${std.json.encode(message)}}"
     let _ = mcp.Sessions.emit(ctx.stream, mcp.notification("notifications/message", params))
 }
@@ -31,7 +40,7 @@ pub fn mcp.progress(ctx: mcp.Ctx, progress: u64, total: u64, message: str) needs
 
 /// Whether the client declared capability `name` (such as `"sampling"`) at `initialize`.
 pub fn mcp.client_has(ctx: mcp.Ctx, name: str) -> bool needs { mcp.Sessions } {
-    let caps = mcp.Sessions.client_capabilities(ctx.session)
+    let caps = if ctx.modern { ctx.client_capabilities.clone() } else { mcp.Sessions.client_capabilities(ctx.session) }
     let v = std.json.Value.parse(caps) ?? std.json.Value.Null
     v.get_view(name).is_some()
 }
@@ -55,6 +64,9 @@ pub fn mcp.request(ctx: mcp.Ctx, method: str, params: str, timeout_ms: u64) -> s
             }
             return reply.get("result") ?? std.json.Value.Null
         }
+        if mcp.cancelled(ctx) {
+            fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "the request was cancelled" }
+        }
         if std.sys.Clock.now() >= deadline {
             fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "no response to ${method} within ${timeout_ms} ms" }
         }
@@ -62,17 +74,13 @@ pub fn mcp.request(ctx: mcp.Ctx, method: str, params: str, timeout_ms: u64) -> s
     }
 }
 
-/// Asks the client to sample an LLM with one user message, and returns the reply's text. Fails
-/// `ToolError` when the client can't sample.
-pub fn mcp.sample_text(ctx: mcp.Ctx, prompt: str, max_tokens: u64) -> str needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError } {
-    if !mcp.client_has(ctx, "sampling") { fail mcp.ToolError { message: "the client doesn't support sampling" } }
-    let message = mcp.PromptMessage { role: .User, content: mcp.text(prompt) }
-    let params = "{\"messages\":[${std.json.encode(message)}],\"maxTokens\":${max_tokens}}"
-    let result = mcp.request(ctx, "sampling/createMessage", params, mcp.DEFAULT_REQUEST_TIMEOUT_MS) catch {
-        e => fail mcp.ToolError { message: "sampling failed: ${e.message}" },
-    }
-    let content = result.get_view("content") ?? std.json.Value.Null
-    (content.get_view("text") ?? std.json.Value.Null).as_str() ?? ""
+/// Asks the client to sample an LLM with one user message, and returns the reply's text.
+/// On 2025-11-25, fails `ToolError` when the client can't sample; on 2026-07-28 this is input
+/// under the key `"sampling"` (see `mcp.ask`).
+pub fn mcp.sample_text(ctx: mcp.Ctx, prompt: str, max_tokens: u64) -> str needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError, mcp.RpcError } {
+    if !ctx.modern && !mcp.client_has(ctx, "sampling") { fail mcp.ToolError { message: "the client doesn't support sampling" } }
+    let answer = mcp.ask(ctx, "sampling", .Sample { prompt: prompt.clone(), max_tokens })?
+    mcp.sampled_text(answer)
 }
 
 /// What the user did with an elicitation.
@@ -84,15 +92,18 @@ pub struct mcp.Elicited {
 }
 
 /// Asks the client to show `message` and collect an object matching `schema` (JSON text, a
-/// flat object schema) from the user. Fails `ToolError` when the client can't elicit.
-pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError } {
-    if !mcp.client_has(ctx, "elicitation") { fail mcp.ToolError { message: "the client doesn't support elicitation" } }
-    let params = "{\"message\":${std.json.encode(message)},\"requestedSchema\":${schema}}"
-    let result = mcp.request(ctx, "elicitation/create", params, mcp.DEFAULT_REQUEST_TIMEOUT_MS) catch {
-        e => fail mcp.ToolError { message: "elicitation failed: ${e.message}" },
-    }
-    let action = (result.get_view("action") ?? std.json.Value.Null).as_str() ?? "cancel"
-    mcp.Elicited { action, content: result.get("content") ?? std.json.Value.Null }
+/// flat object schema) from the user. On 2025-11-25, fails `ToolError` when the client can't
+/// elicit; on 2026-07-28 this is input under the key `"elicitation"` (see `mcp.ask`).
+pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError, mcp.RpcError } {
+    if !ctx.modern && !mcp.client_has(ctx, "elicitation") { fail mcp.ToolError { message: "the client doesn't support elicitation" } }
+    let answer = mcp.ask(ctx, "elicitation", .Elicit { message: message.clone(), schema: schema.clone() })?
+    mcp.elicited(answer)
+}
+
+/// Whether the client cancelled the request (`notifications/cancelled`). A long handler can
+/// check it and stop early; the server sends no response for a cancelled request either way.
+pub fn mcp.cancelled(ctx: mcp.Ctx) -> bool needs { mcp.Sessions } {
+    mcp.Sessions.is_cancelled(ctx.session, ctx.request_id)
 }
 
 /// Closes the HTTP connection carrying the request's stream without ending the stream (SEP-1699
@@ -101,12 +112,36 @@ pub fn mcp.close_connection(ctx: mcp.Ctx) needs { mcp.Sessions } {
     mcp.Sessions.detach(ctx.stream)
 }
 
-/// Tells every session subscribed to `uri` that it changed (`notifications/resources/updated`),
-/// on its standalone stream.
-pub fn mcp.resource_updated(uri: str) needs { mcp.Sessions } {
-    let note = mcp.notification("notifications/resources/updated", "{\"uri\":${std.json.encode(uri)}}")
-    for session in mcp.Sessions.subscribers(uri) {
-        let stream = mcp.Sessions.standalone(session)
-        if stream > 0 { let _ = mcp.Sessions.emit(stream, note) }
+/// Tells clients that `change` happened: 2025-11-25 sessions on their standalone `GET` stream
+/// (resource updates only to sessions subscribed to the URI), and 2026-07-28 clients on each
+/// `subscriptions/listen` stream that opted in, tagged with its subscription id.
+pub fn mcp.notify_change(change: mcp.Change) needs { mcp.Sessions } {
+    let (method, params) = match change {
+        .ToolsList => ("notifications/tools/list_changed", ""),
+        .PromptsList => ("notifications/prompts/list_changed", ""),
+        .ResourcesList => ("notifications/resources/list_changed", ""),
+        .Resource(uri) => ("notifications/resources/updated", "\"uri\":${std.json.encode(uri)}"),
     }
+    let legacy = mcp.notification(method, "{${params}}")
+    match change {
+        .Resource(uri) => {
+            for session in mcp.Sessions.subscribers(uri) {
+                let stream = mcp.Sessions.standalone(session)
+                if stream > 0 { let _ = mcp.Sessions.emit(stream, legacy) }
+            }
+        },
+        _ => {
+            for stream in mcp.Sessions.standalone_streams() { let _ = mcp.Sessions.emit(stream, legacy) }
+        },
+    }
+    let sep = if params.is_empty() { "" } else { "," }
+    for (stream, sub) in mcp.Sessions.listeners_for(change) {
+        let tagged = "{${params}${sep}\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${sub}}}"
+        let _ = mcp.Sessions.emit(stream, mcp.notification(method, tagged))
+    }
+}
+
+/// `notify_change(.Resource(uri))`: the resource at `uri` changed.
+pub fn mcp.resource_updated(uri: str) needs { mcp.Sessions } {
+    mcp.notify_change(.Resource(uri.clone()))
 }

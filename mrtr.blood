@@ -1,0 +1,142 @@
+/// Asking the client for input: elicitation, sampling and roots. The same handler code serves
+/// both revisions:
+///
+/// - On 2026-07-28 (Multi Round-Trip Requests, SEP-2322) the server can't send requests. When a
+///   handler asks for input the retried request doesn't carry yet, it stops, and the client
+///   gets an `InputRequiredResult` listing what to answer, by key. The client retries the same
+///   request with `inputResponses` under those keys, and the handler runs again from the start,
+///   this time getting its answers. A handler keeps state across rounds in `requestState`,
+///   which the server signs so a client can't forge it.
+/// - On 2025-11-25 each request goes to the client on the request's SSE stream, and the handler
+///   waits for the answer.
+namespace mcp
+
+/// A request for input from the client.
+pub enum mcp.InputRequest {
+    /// `elicitation/create`: show `message` and collect an object matching `schema` (JSON text).
+    Elicit { message: str, schema: str }
+    /// `sampling/createMessage` with one user message.
+    Sample { prompt: str, max_tokens: u64 }
+    /// `roots/list`.
+    ListRoots
+}
+
+/// The JSON-RPC method of `r`.
+pub fn mcp.InputRequest.method(r: mcp.InputRequest) -> str {
+    match r {
+        .Elicit { .. } => "elicitation/create",
+        .Sample { .. } => "sampling/createMessage",
+        .ListRoots => "roots/list",
+    }
+}
+
+/// The client capability answering `r` needs.
+pub fn mcp.InputRequest.capability(r: mcp.InputRequest) -> str {
+    match r {
+        .Elicit { .. } => "elicitation",
+        .Sample { .. } => "sampling",
+        .ListRoots => "roots",
+    }
+}
+
+/// The request's `params`, as JSON text.
+pub fn mcp.InputRequest.params(r: mcp.InputRequest) -> str {
+    match r {
+        .Elicit { message, schema } => "{\"message\":${std.json.encode(message)},\"requestedSchema\":${schema}}",
+        .Sample { prompt, max_tokens } => {
+            let message = mcp.PromptMessage { role: .User, content: mcp.text(prompt) }
+            "{\"messages\":[${std.json.encode(message)}],\"maxTokens\":${max_tokens}}"
+        },
+        .ListRoots => "{}",
+    }
+}
+
+/// The marker a handler's failure carries when it needs input (2026-07-28). It never reaches
+/// the client: the server turns it into an `InputRequiredResult`.
+pub const mcp.INPUT_REQUIRED: i64 = -32099
+
+/// The client's answers to `requests`, by key. `state` is the `requestState` to issue if the
+/// client has to answer first; pass `ctx.request_state` to keep the current one.
+///
+/// On 2026-07-28 a request the client hasn't answered yet stops the handler (see the namespace
+/// docs). On either revision, input whose capability the client didn't declare fails
+/// `MISSING_REQUIRED_CLIENT_CAPABILITY` (`-32021`) with the capabilities in `data`.
+pub fn mcp.ask_all(ctx: mcp.Ctx, requests: Vec<(str, mcp.InputRequest)>, state: str) -> Map<str, std.json.Value> needs { mcp.Sessions, std.sys.Clock } fails { mcp.RpcError } {
+    let answers: Map<str, std.json.Value> = Map.new()
+    let caps = if ctx.modern { ctx.client_capabilities.clone() } else { mcp.Sessions.client_capabilities(ctx.session) }
+    let declared = std.json.Value.parse(caps) ?? std.json.Value.Null
+    let responses = if ctx.input_responses.is_empty() { std.json.Value.Null } else { std.json.Value.parse(ctx.input_responses) ?? std.json.Value.Null }
+    let missing: Vec<(str, mcp.InputRequest)> = []
+    for (key, r) in requests {
+        if ctx.modern && responses.get_view(key) is .Some(v) {
+            answers.insert(key.clone(), v.to_owned())
+        } else {
+            missing.push((key.clone(), r.clone()))
+        }
+    }
+    if missing.is_empty() { return answers }
+    let lacking: Vec<str> = []
+    for (_, r) in missing {
+        let cap = r.capability()
+        if declared.get_view(cap).is_none() && !lacking.contains(cap) { lacking.push(cap) }
+    }
+    if !lacking.is_empty() {
+        let parts = lacking.map { c => "${std.json.encode(c)}:{}" }
+        fail mcp.RpcError {
+            code: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY,
+            message: "Missing required client capability: ${std.text.join(lacking, ", ")}",
+            data: "{\"requiredCapabilities\":{${std.text.join(parts, ",")}}}",
+        }
+    }
+    if !ctx.modern {
+        for (key, r) in missing {
+            let v = mcp.request(ctx, r.method(), r.params(), mcp.DEFAULT_REQUEST_TIMEOUT_MS)?
+            answers.insert(key.clone(), v)
+        }
+        return answers
+    }
+    let items: Vec<str> = []
+    for (key, r) in missing {
+        items.push("${std.json.encode(key)}:{\"method\":${std.json.encode(r.method())},\"params\":${r.params()}}")
+    }
+    fail mcp.RpcError {
+        code: mcp.INPUT_REQUIRED,
+        message: "input required",
+        data: "{\"inputRequests\":{${std.text.join(items, ",")}},\"requestState\":${std.json.encode(state)}}",
+    }
+}
+
+/// The client's answer to one request, under `key`. Keeps the current `requestState`.
+pub fn mcp.ask(ctx: mcp.Ctx, key: str, request: mcp.InputRequest) -> std.json.Value needs { mcp.Sessions, std.sys.Clock } fails { mcp.RpcError } {
+    let answers = mcp.ask_all(ctx, [(key.clone(), request.clone())], ctx.request_state)?
+    answers.get_cloned(key) ?? std.json.Value.Null
+}
+
+/// The text of a sampling answer (`content.text`), or `""`.
+pub fn mcp.sampled_text(answer: std.json.Value) -> str {
+    let content = answer.get_view("content") ?? return ""
+    (content.get_view("text") ?? std.json.Value.Null).as_str() ?? ""
+}
+
+/// An elicitation answer as `mcp.Elicited`.
+pub fn mcp.elicited(answer: std.json.Value) -> mcp.Elicited {
+    let action = (answer.get_view("action") ?? std.json.Value.Null).as_str() ?? "cancel"
+    mcp.Elicited { action, content: answer.get("content") ?? std.json.Value.Null }
+}
+
+/// `state` signed for a client to carry: base64url of the state, `.`, and a keyed BLAKE3 MAC.
+pub fn mcp.sign_state(key: [u8; 32], state: str) -> str {
+    let bytes = std.bytes.of_str(state)
+    let mac = std.hash.blake3_keyed(key, bytes.view_of())
+    "${std.enc.base64_str(bytes.view_of(), .UrlNoPad)}.${std.enc.base64_str(mac[0..32], .UrlNoPad)}"
+}
+
+/// The state inside `signed`, when its MAC checks out under `key`.
+pub fn mcp.verify_state(key: [u8; 32], signed: str) -> Option<str> {
+    let dot = (try signed.rfind(".")).ok() ?? return .None
+    let body = (try std.enc.base64_decode_vec(std.bytes.of_str(signed[0..dot]).view_of(), .UrlNoPad)).ok() ?? return .None
+    let mac = (try std.enc.base64_decode_vec(std.bytes.of_str(signed[dot + 1..signed.len()]).view_of(), .UrlNoPad)).ok() ?? return .None
+    let want = std.hash.blake3_keyed(key, body.view_of())
+    if !std.crypto.ct_eq(mac.view_of(), want[0..32]) { return .None }
+    (try std.text.from_utf8(body)).ok()
+}

@@ -47,6 +47,8 @@ priv struct HttpRequest {
     last_event_id: str
     keep_alive: bool
     body: str
+    /// Every header, its name in lower case and its value trimmed, in order.
+    headers: Vec<(str, str)>
 }
 
 priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, listener: i32) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
@@ -128,6 +130,7 @@ priv fn mcp.read_request(config: mcp.HttpConfig, fd: i32, mut buf: std.bytes.Byt
         last_event_id: mcp.header_text(rx, head, "last-event-id"),
         keep_alive: head.keep_alive,
         body: std.text.from_utf8_lossy(rx[end..total]),
+        headers: mcp.all_headers(std.text.from_utf8_lossy(rx[0..end])),
     }
     let rest: Vec<u8> = rx[total..rx.len()].to_vec()
     buf.clear()
@@ -154,6 +157,29 @@ priv fn mcp.read_more(fd: i32, mut buf: std.bytes.Bytes, deadline: u64) -> bool 
         let left_ms = (deadline - now) / 1_000_000
         let _ = mcp.wait_readable(fd, std.num.min(left_ms + 1, 1000))
     }
+}
+
+/// The header lines of a request head, as `(lower-case name, trimmed value)`.
+priv fn mcp.all_headers(head: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let first = true
+    for line in head.split("\r\n") {
+        if first {
+            first = false
+            continue
+        }
+        let colon = (try line.find(":")).ok() ?? continue
+        out.push((line[0..colon].trim().lower(), line[colon + 1..line.len()].trim()))
+    }
+    out
+}
+
+/// The value of header `name` (lower case), or `None`.
+priv fn mcp.header_of(req: HttpRequest, name: str) -> Option<str> {
+    for (n, v) in req.headers {
+        if n == name { return .Some(v.clone()) }
+    }
+    .None
 }
 
 priv fn mcp.span_text(rx: [u8], s: std.bytes.Span) -> str {
@@ -183,7 +209,7 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: Ht
         mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Origin not allowed" }, "")
         return req.keep_alive
     }
-    if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
+    if !(req.method is .Post) && !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
         mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
         return req.keep_alive
     }
@@ -210,7 +236,7 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: Ht
     }
 }
 
-priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Random } {
+priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
         mcp.write_rpc_error(fd, 406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
         return req.keep_alive
@@ -224,6 +250,13 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
             mcp.write_rpc_error(fd, 400, e, "")
             return req.keep_alive
         },
+    }
+    if mcp.is_modern(msg, req.protocol) {
+        return respond_modern(server, config, fd, req, msg)
+    }
+    if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
+        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
+        return req.keep_alive
     }
     if msg.kind is .Request && msg.method == "initialize" {
         let session = mcp.new_session_id()

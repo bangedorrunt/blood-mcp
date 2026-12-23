@@ -50,7 +50,7 @@ test "initialize answers an unknown version with the latest" {
 
 test "a server with no tools doesn't advertise tools" {
     provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
-        let caps = std.json.Value.parse(mcp.capabilities())?
+        let caps = std.json.Value.parse(mcp.capabilities(mcp.conformance.server()))?
         assert caps.get_view("tools").is_none()
         assert caps.get_view("resources").is_none()
         assert caps.get_view("completions").is_none()

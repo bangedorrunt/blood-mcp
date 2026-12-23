@@ -1,0 +1,196 @@
+/// The 2026-07-28 revision: stateless requests. There is no `initialize` and no session; each
+/// request carries its protocol version and the client's capabilities in `_meta`, results carry
+/// `resultType` and the server's identity, list and read results carry caching hints, and a
+/// handler that needs input answers with an `InputRequiredResult` (see `mrtr.blood`).
+///
+/// A server speaks both revisions at once: `mcp.is_modern` tells them apart per request.
+namespace mcp
+
+/// The stateless revision.
+pub const mcp.MODERN_VERSION: str = "2026-07-28"
+
+/// Every revision this server speaks, newest first.
+pub fn mcp.supported_versions() -> Vec<str> {
+    ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+}
+
+/// The revisions a stateless request may name.
+pub fn mcp.modern_versions() -> Vec<str> { ["2026-07-28"] }
+
+/// Whether `msg` is a 2026-07-28 request: it names a method only that revision has, or its
+/// `_meta` carries the revision's keys. `header` is the `MCP-Protocol-Version` header (`""`
+/// on stdio): a version the `initialize` revisions don't know also selects this one.
+pub fn mcp.is_modern(msg: mcp.Incoming, header: str) -> bool {
+    if msg.method == "server/discover" || msg.method == "subscriptions/listen" { return true }
+    if msg.params.get_view("_meta") is .Some(meta) {
+        if meta.get_view("io.modelcontextprotocol/protocolVersion").is_some() || meta.get_view("io.modelcontextprotocol/clientCapabilities").is_some() {
+            return true
+        }
+    }
+    !header.is_empty() && !mcp.supports_version(header)
+}
+
+/// What a stateless request's `_meta` says.
+pub struct mcp.RequestMeta {
+    pub version: str
+    /// The client's capabilities, as JSON text.
+    pub capabilities: str
+    pub log_level: str = ""
+}
+
+/// `msg`'s `_meta`, checked: it must name a protocol version and the client's capabilities, or
+/// the request fails `INVALID_PARAMS` (HTTP 400).
+pub fn mcp.request_meta(msg: mcp.Incoming) -> mcp.RequestMeta fails { mcp.RpcError } {
+    let meta = msg.params.get_view("_meta") ?? fail mcp.RpcError.invalid_params("_meta is required: it must carry io.modelcontextprotocol/protocolVersion and io.modelcontextprotocol/clientCapabilities")
+    let version = (meta.get_view("io.modelcontextprotocol/protocolVersion") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("_meta.io.modelcontextprotocol/protocolVersion is required")
+    let caps = meta.get_view("io.modelcontextprotocol/clientCapabilities") ?? fail mcp.RpcError.invalid_params("_meta.io.modelcontextprotocol/clientCapabilities is required")
+    if !caps.is_object() { fail mcp.RpcError.invalid_params("_meta.io.modelcontextprotocol/clientCapabilities must be an object") }
+    let level = (meta.get_view("io.modelcontextprotocol/logLevel") ?? std.json.Value.Null).as_str() ?? ""
+    mcp.RequestMeta { version, capabilities: caps.encode(), log_level: level }
+}
+
+/// Fails `UNSUPPORTED_PROTOCOL_VERSION` with the supported versions when `version` isn't one a
+/// stateless request may name.
+pub fn mcp.check_version(version: str) fails { mcp.RpcError } {
+    let ok = mcp.modern_versions()
+    if ok.contains(version) { return }
+    let list = ok.map { v => std.json.encode(v) }
+    fail mcp.RpcError {
+        code: mcp.UNSUPPORTED_PROTOCOL_VERSION,
+        message: "Unsupported protocol version: ${version}",
+        data: "{\"supported\":[${std.text.join(list, ",")}],\"requested\":${std.json.encode(version)}}",
+    }
+}
+
+/// The HTTP status for a stateless request's error response.
+pub fn mcp.status_for(code: i64) -> u16 {
+    if code == mcp.METHOD_NOT_FOUND { return 404 }
+    if code == mcp.HEADER_MISMATCH || code == mcp.MISSING_REQUIRED_CLIENT_CAPABILITY || code == mcp.UNSUPPORTED_PROTOCOL_VERSION { return 400 }
+    200
+}
+
+/// What a stateless request gets back: the response, and the HTTP status that goes with it.
+pub struct mcp.ModernReply {
+    pub status: u16
+    pub body: str
+}
+
+/// Answers a stateless request whose `_meta` is `meta` (already checked with `request_meta`
+/// and `check_version`). The handler's messages go out on `stream`.
+pub fn mcp.handle_modern(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> mcp.ModernReply needs { mcp.Features } {
+    let r = try mcp.modern_result(server, stream, msg, meta)
+    match r {
+        .Ok(text) => mcp.ModernReply { status: 200, body: mcp.result_response(msg.id, text) },
+        .Err(e) => mcp.ModernReply { status: mcp.status_for(e.code), body: mcp.error_response(msg.id, e) },
+    }
+}
+
+/// Which methods only a capability makes available.
+priv fn mcp.method_capability(method: str) -> str {
+    if method.starts_with("tools/") { return "tools" }
+    if method.starts_with("prompts/") { return "prompts" }
+    if method.starts_with("resources/") { return "resources" }
+    if method == "completion/complete" { return "completions" }
+    ""
+}
+
+/// The methods a stateless request may call.
+priv fn mcp.modern_method(method: str) -> bool {
+    method == "server/discover" || method == "tools/list" || method == "tools/call"
+        || method == "resources/list" || method == "resources/templates/list" || method == "resources/read"
+        || method == "prompts/list" || method == "prompts/get" || method == "completion/complete"
+}
+
+/// The methods whose results carry caching hints.
+priv fn mcp.cacheable(method: str) -> bool {
+    method == "server/discover" || method == "tools/list" || method == "prompts/list"
+        || method == "resources/list" || method == "resources/templates/list" || method == "resources/read"
+}
+
+/// The methods that may answer with an `InputRequiredResult`.
+priv fn mcp.may_ask(method: str) -> bool {
+    method == "tools/call" || method == "prompts/get" || method == "resources/read"
+}
+
+priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> str needs { mcp.Features } fails { mcp.RpcError } {
+    let method = msg.method
+    if !mcp.modern_method(method) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
+    let needed = mcp.method_capability(method)
+    if !needed.is_empty() {
+        let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
+        if caps.get_view(needed).is_none() { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method} (the server has no ${needed})" } }
+    }
+    let state = match msg.params.get_view("requestState") {
+        .Some(v) => {
+            let signed = v.as_str() ?? fail mcp.RpcError.invalid_params("requestState must be a string")
+            mcp.verify_state(mcp.Sessions.state_key(), signed) ?? fail mcp.RpcError.invalid_params("requestState failed its integrity check")
+        },
+        .None => "",
+    }
+    let responses = match msg.params.get_view("inputResponses") {
+        .Some(v) => {
+            if !v.is_object() { fail mcp.RpcError.invalid_params("inputResponses must be an object") }
+            v.encode()
+        },
+        .None => "",
+    }
+    let ctx = mcp.Ctx {
+        session: "",
+        stream,
+        request_id: msg.id.clone(),
+        progress_token: mcp.progress_token(msg.params),
+        modern: true,
+        client_capabilities: meta.capabilities.clone(),
+        log_level: meta.log_level.clone(),
+        input_responses: responses,
+        request_state: state,
+    }
+    let result = if method == "server/discover" {
+        mcp.discover_result(server)
+    } else {
+        mcp.answer(server, ctx, method, msg.params) catch {
+            mcp.RpcError { code, message, data } => {
+                if code == mcp.INPUT_REQUIRED {
+                    if !mcp.may_ask(method) { fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "${method} can't ask the client for input" } }
+                    return mcp.input_required_result(server, data)?
+                }
+                if code == mcp.RESOURCE_NOT_FOUND { fail mcp.RpcError { code: mcp.INVALID_PARAMS, message, data } }
+                fail mcp.RpcError { code, message, data }
+            },
+        }
+    }
+    let extra = "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}"
+    if mcp.cacheable(method) {
+        extra.push(",\"ttlMs\":${server.ttl_ms},\"cacheScope\":${std.json.encode(server.cache_scope)}")
+    }
+    mcp.with_fields(result, extra)
+}
+
+/// `object` (JSON object text) with `fields` (JSON members text) added at the end.
+pub fn mcp.with_fields(object: str, fields: str) -> str {
+    let body = object.trim()
+    if body == "{}" { return "{${fields}}" }
+    "${body[0..body.len() - 1]},${fields}}"
+}
+
+/// The `server/discover` result, before the envelope.
+priv fn mcp.discover_result(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+    let versions = mcp.supported_versions().map { v => std.json.encode(v) }
+    let out = "{\"supportedVersions\":[${std.text.join(versions, ",")}],\"capabilities\":${mcp.capabilities(server)}"
+    if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
+    out.push("}")
+    out
+}
+
+/// The `InputRequiredResult` for a handler's input request (`data` from `mcp.ask_all`).
+priv fn mcp.input_required_result(server: mcp.Server, data: str) -> str needs { mcp.Sessions } fails { mcp.RpcError } {
+    let v = std.json.Value.parse(data) catch {
+        std.json.Bad { .. } => fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "malformed input request" },
+    }
+    let requests = (v.get_view("inputRequests") ?? std.json.Value.Null).encode()
+    let state = (v.get_view("requestState") ?? std.json.Value.Null).as_str() ?? ""
+    let out = "{\"resultType\":\"input_required\",\"inputRequests\":${requests}"
+    if !state.is_empty() { out.push(",\"requestState\":${std.json.encode(mcp.sign_state(mcp.Sessions.state_key(), state))}") }
+    out.push(",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}}")
+    out
+}

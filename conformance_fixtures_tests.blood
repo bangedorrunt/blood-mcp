@@ -23,7 +23,28 @@ const ELICIT_ENUMS: str = "{\"type\":\"object\",\"properties\":{\"untitledSingle
 
 const ELICIT_USER: str = "{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},\"required\":[\"username\",\"email\"]}"
 
-const SCHEMA_2020_12: str = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"$$defs\":{\"address\":{\"type\":\"object\",\"properties\":{\"street\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"}}}},\"properties\":{\"name\":{\"type\":\"string\"},\"address\":{\"$$ref\":\"#/$$defs/address\"}},\"additionalProperties\":false}"
+const SCHEMA_2020_12: str = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"$$defs\":{\"address\":{\"$$anchor\":\"addressDef\",\"type\":\"object\",\"properties\":{\"street\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"}}}},\"properties\":{\"name\":{\"type\":\"string\"},\"address\":{\"$$ref\":\"#/$$defs/address\"},\"contactMethod\":{\"type\":\"string\",\"enum\":[\"phone\",\"email\"]},\"phone\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},\"allOf\":[{\"anyOf\":[{\"required\":[\"phone\"]},{\"required\":[\"email\"]}]}],\"if\":{\"properties\":{\"contactMethod\":{\"const\":\"phone\"}},\"required\":[\"contactMethod\"]},\"then\":{\"required\":[\"phone\"]},\"else\":{\"required\":[\"email\"]},\"additionalProperties\":false}"
+
+priv fn object_schema(property: str, kind: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"${property}\":{\"type\":\"${kind}\"}},\"required\":[\"${property}\"]}"
+}
+
+/// `field` of an elicitation answer's content, or `fallback`.
+priv fn elicited_field(answer: std.json.Value, field: str, fallback: str) -> str {
+    let content = answer.get_view("content") ?? return fallback.clone()
+    (content.get_view(field) ?? std.json.Value.Null).as_str() ?? fallback.clone()
+}
+
+priv fn roots_text(answer: std.json.Value) -> str {
+    let roots = answer.get_view("roots") ?? return ""
+    let uris: Vec<str> = []
+    for i in 0..roots.len() {
+        if roots.at_view(i) is .Some(r) && (r.get_view("uri") ?? std.json.Value.Null).as_str() is .Some(u) { uris.push(u) }
+    }
+    std.text.join(uris, ", ")
+}
+
+const PARAM_HEADERS_SCHEMA: str = "{\"type\":\"object\",\"properties\":{\"region\":{\"type\":\"string\",\"x-mcp-header\":\"Region\"}},\"required\":[\"region\"]}"
 
 priv fn elicited_text(prefix: str, e: mcp.Elicited) -> str {
     "${prefix}: action=${e.action}, content=${e.content.encode()}"
@@ -46,6 +67,21 @@ pub layer mcp.conformance.Tools: mcp.Tools needs { mcp.Sessions, std.sys.Clock }
             tool("test_elicitation_sep1330_enums", "Tool that tests elicitation with enum schemas"),
             tool_with("json_schema_2020_12_tool", "Tool with JSON Schema 2020-12 features", SCHEMA_2020_12),
             tool("test_reconnection", "Closes the SSE connection mid-call, then answers on the resumed stream"),
+            // 2026-07-28 fixtures.
+            tool("test_missing_capability", "Asks the client to sample, which needs the sampling capability"),
+            tool("test_streaming_elicitation", "Elicits the user's name"),
+            tool("test_logging_tool", "Logs while it runs"),
+            tool("test_trigger_tool_change", "Announces that the tool list changed"),
+            tool("test_trigger_prompt_change", "Announces that the prompt list changed"),
+            tool_with("test_param_headers", "Echoes the region its Mcp-Param-Region header mirrors", PARAM_HEADERS_SCHEMA),
+            tool("test_input_required_result_elicitation", "Asks for a name via elicitation, then greets it"),
+            tool("test_input_required_result_sampling", "Asks the client's model a question via sampling"),
+            tool("test_input_required_result_list_roots", "Asks the client for its roots"),
+            tool("test_input_required_result_request_state", "Round-trips opaque requestState alongside an elicitation"),
+            tool("test_input_required_result_multiple_inputs", "Asks for an elicitation, a sampling and the client's roots in one round trip"),
+            tool("test_input_required_result_multi_round", "Collects a name, then a colour, over two rounds of evolving requestState"),
+            tool("test_input_required_result_tampered_state", "Issues integrity-protected requestState; the server rejects it if edited"),
+            tool("test_input_required_result_capabilities", "Only asks for input the client declared it can answer"),
         ]
     }
 
@@ -100,6 +136,89 @@ pub layer mcp.conformance.Tools: mcp.Tools needs { mcp.Sessions, std.sys.Clock }
                 mcp.CallToolResult.text(elicited_text("Elicitation completed", e))
             },
             "json_schema_2020_12_tool" => mcp.CallToolResult.text("JSON Schema 2020-12 tool called successfully."),
+            "test_missing_capability" => mcp.CallToolResult.text(mcp.sample_text(ctx, "Say hello", 20)?),
+            "test_streaming_elicitation" => {
+                let a = mcp.ask(ctx, "user_name", .Elicit { message: "What is your name?", schema: object_schema("name", "string") })?
+                mcp.CallToolResult.text("Hello, ${elicited_field(a, "name", "stranger")}")
+            },
+            "test_logging_tool" => {
+                mcp.log(ctx, .Info, "test_logging_tool ran")
+                mcp.CallToolResult.text("Logged.")
+            },
+            "test_trigger_tool_change" => {
+                mcp.notify_change(.ToolsList)
+                mcp.CallToolResult.text("Tool list change announced.")
+            },
+            "test_trigger_prompt_change" => {
+                mcp.notify_change(.PromptsList)
+                mcp.CallToolResult.text("Prompt list change announced.")
+            },
+            "test_param_headers" => {
+                let where_ = (args.get_view("region") ?? std.json.Value.Null).as_str() ?? ""
+                mcp.CallToolResult.text("region=${where_}")
+            },
+            "test_input_required_result_elicitation" => {
+                let a = mcp.ask(ctx, "user_name", .Elicit { message: "What is your name?", schema: object_schema("name", "string") })?
+                mcp.CallToolResult.text("Hello, ${elicited_field(a, "name", "stranger")}!")
+            },
+            "test_input_required_result_sampling" => {
+                let a = mcp.ask(ctx, "capital_question", .Sample { prompt: "What is the capital of France?", max_tokens: 100 })?
+                mcp.CallToolResult.text("The model said: ${mcp.sampled_text(a)}")
+            },
+            "test_input_required_result_list_roots" => {
+                let a = mcp.ask(ctx, "client_roots", .ListRoots)?
+                mcp.CallToolResult.text("Client roots: ${roots_text(a)}")
+            },
+            "test_input_required_result_request_state" => {
+                let answers = mcp.ask_all(ctx, [("confirm", mcp.InputRequest.Elicit { message: "Please confirm", schema: object_schema("ok", "boolean") })], "awaiting-confirmation")?
+                let marker = if ctx.request_state == "awaiting-confirmation" { "state-ok" } else { "state-missing" }
+                let action = (answers.get_cloned("confirm") ?? std.json.Value.Null).get("action") ?? std.json.Value.Null
+                mcp.CallToolResult.text("${marker} (${action.as_str() ?? ""})")
+            },
+            "test_input_required_result_multiple_inputs" => {
+                let answers = mcp.ask_all(ctx, [
+                    ("user_name", mcp.InputRequest.Elicit { message: "What is your name?", schema: object_schema("name", "string") }),
+                    ("greeting", mcp.InputRequest.Sample { prompt: "Generate a greeting", max_tokens: 50 }),
+                    ("client_roots", mcp.InputRequest.ListRoots),
+                ], "collecting-inputs")?
+                let who = elicited_field(answers.get_cloned("user_name") ?? std.json.Value.Null, "name", "stranger")
+                let greeting = mcp.sampled_text(answers.get_cloned("greeting") ?? std.json.Value.Null)
+                let roots = roots_text(answers.get_cloned("client_roots") ?? std.json.Value.Null)
+                mcp.CallToolResult.text("${greeting} ${who} (roots: ${roots})")
+            },
+            "test_input_required_result_multi_round" => {
+                let colour = mcp.InputRequest.Elicit { message: "Step 2: What is your favorite color?", schema: object_schema("color", "string") }
+                if ctx.request_state == "round-2" {
+                    let a = mcp.ask_all(ctx, [("step2", colour)], "round-2")?
+                    mcp.CallToolResult.text("Favourite colour: ${elicited_field(a.get_cloned("step2") ?? std.json.Value.Null, "color", "none")}")
+                } else if ctx.request_state == "round-1" {
+                    let _ = mcp.ask_all(ctx, [("step2", colour)], "round-2")?
+                    mcp.CallToolResult.text("colour requested")
+                } else {
+                    let _ = mcp.ask_all(ctx, [("step1", mcp.InputRequest.Elicit { message: "Step 1: What is your name?", schema: object_schema("name", "string") })], "round-1")?
+                    mcp.CallToolResult.text("name requested")
+                }
+            },
+            "test_input_required_result_tampered_state" => {
+                let answers = mcp.ask_all(ctx, [("confirm", mcp.InputRequest.Elicit { message: "Please confirm", schema: object_schema("ok", "boolean") })], "integrity-protected")?
+                let action = (answers.get_cloned("confirm") ?? std.json.Value.Null).get("action") ?? std.json.Value.Null
+                mcp.CallToolResult.text("confirmed: ${action.as_str() ?? ""}")
+            },
+            "test_input_required_result_capabilities" => {
+                let wanted: Vec<(str, mcp.InputRequest)> = []
+                if mcp.client_has(ctx, "elicitation") { wanted.push(("user_name", mcp.InputRequest.Elicit { message: "What is your name?", schema: object_schema("name", "string") })) }
+                if mcp.client_has(ctx, "sampling") { wanted.push(("greeting", mcp.InputRequest.Sample { prompt: "Generate a greeting", max_tokens: 50 })) }
+                let answers = mcp.ask_all(ctx, wanted, ctx.request_state)?
+                let who = match answers.get_cloned("user_name") {
+                    .Some(a) => elicited_field(a, "name", "stranger"),
+                    .None => "not asked",
+                }
+                let greeting = match answers.get_cloned("greeting") {
+                    .Some(a) => mcp.sampled_text(a),
+                    .None => "not asked",
+                }
+                mcp.CallToolResult.text("greeting=${greeting}, name=${who}")
+            },
             "test_reconnection" => {
                 std.sys.Clock.sleep(std.time.millis(50))
                 mcp.close_connection(ctx)
@@ -134,7 +253,7 @@ pub layer mcp.conformance.Resources: mcp.Resources {
             let id = uri[16..uri.len() - 5]
             return [text_contents(uri, "application/json", "{\"id\":\"${id}\",\"templateTest\":true,\"data\":\"Data for ID: ${id}\"}")]
         }
-        fail mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "resource not found: ${uri}" }
+        fail mcp.RpcError.resource_not_found(uri)
     }
 }
 
@@ -146,17 +265,22 @@ priv fn arg(name: str, description: str, required: bool) -> mcp.PromptArgument {
     mcp.PromptArgument { name: name.clone(), description: .Some(description.clone()), required: .Some(required) }
 }
 
-pub layer mcp.conformance.Prompts: mcp.Prompts {
+pub layer mcp.conformance.Prompts: mcp.Prompts needs { mcp.Sessions, std.sys.Clock } {
     fn list() -> Vec<mcp.Prompt> {
         [
             mcp.Prompt { name: "test_simple_prompt", description: .Some("Simple prompt for testing") },
             mcp.Prompt { name: "test_prompt_with_arguments", description: .Some("Parameterized prompt for testing"), arguments: [arg("arg1", "First test argument", true), arg("arg2", "Second test argument", true)] },
             mcp.Prompt { name: "test_prompt_with_embedded_resource", description: .Some("Prompt with embedded resource for testing"), arguments: [arg("resourceUri", "URI of resource to embed", true)] },
             mcp.Prompt { name: "test_prompt_with_image", description: .Some("Prompt with image for testing") },
+            mcp.Prompt { name: "test_input_required_result_prompt", description: .Some("Prompt that elicits its context before it renders") },
         ]
     }
-    fn get(_ctx: mcp.Ctx, name: str, args: Map<str, str>) -> mcp.GetPromptResult fails { mcp.RpcError } {
+    fn get(ctx: mcp.Ctx, name: str, args: Map<str, str>) -> mcp.GetPromptResult fails { mcp.RpcError } {
         match name {
+            "test_input_required_result_prompt" => {
+                let a = mcp.ask(ctx, "user_context", .Elicit { message: "What context should the prompt use?", schema: object_schema("context", "string") })?
+                mcp.GetPromptResult { messages: [user(move mcp.text("Context: ${elicited_field(a, "context", "none")}"))] }
+            },
             "test_simple_prompt" => mcp.GetPromptResult { messages: [user(move mcp.text("This is a simple prompt for testing."))] },
             "test_prompt_with_arguments" => {
                 let a1 = args.get_cloned("arg1") ?? ""
@@ -192,5 +316,5 @@ pub layer mcp.conformance.Completions: mcp.Completions {
 pub bundle mcp.conformance.Fixtures = { mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions }
 
 pub fn mcp.conformance.server() -> mcp.Server {
-    mcp.Server { info: mcp.Implementation { name: "blood-mcp-conformance", version: "0.1.0" } }
+    mcp.Server { info: mcp.Implementation { name: "blood-mcp-conformance", version: "0.1.0" }, list_changed: true }
 }

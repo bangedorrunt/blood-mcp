@@ -49,6 +49,9 @@ priv fn mcp.stdio_read(server: mcp.Server, queue: std.sync.Channel<str>) needs {
                 .Ok(m) => {
                     if m.kind is .Response {
                         let _ = mcp.handle(server, mcp.STDIO_SESSION, 0, m)
+                    } else if m.kind is .Notification {
+                        // Cancellation has to take effect while the request runs.
+                        mcp.stdio_notified(m)
                     } else if m.method == "initialize" {
                         mcp.stdio_answer(server, line)
                     } else {
@@ -64,9 +67,22 @@ priv fn mcp.stdio_read(server: mcp.Server, queue: std.sync.Channel<str>) needs {
     }
 }
 
+/// Acts on a notification at once. Cancelling a `subscriptions/listen` request ends its stream.
+priv fn mcp.stdio_notified(msg: mcp.Incoming) needs { mcp.Sessions } {
+    mcp.notified(mcp.STDIO_SESSION, msg.method, msg.params)
+    if msg.method != "notifications/cancelled" { return }
+    let .Some(id) = msg.params.get_view("requestId") else { return }
+    let stream = mcp.Sessions.listener_stream(id.encode())
+    if stream > 0 { mcp.Sessions.drop_stream(stream) }
+}
+
 /// Answers one queued line, sending the handler's messages and then the response.
 priv fn mcp.stdio_answer(server: mcp.Server, line: str) needs { mcp.Features } {
     let .Ok(msg) = try mcp.parse(line) else { return }
+    if mcp.is_modern(msg, "") {
+        mcp.stdio_modern(server, msg)
+        return
+    }
     let stream = mcp.Sessions.open_stream(mcp.STDIO_SESSION, .Stdout)
     let reply = mcp.handle(server, mcp.STDIO_SESSION, stream, msg)
     if !reply.is_empty() { let _ = mcp.Sessions.emit(stream, reply) }
@@ -77,5 +93,35 @@ priv fn mcp.stdio_answer(server: mcp.Server, line: str) needs { mcp.Features } {
 priv fn mcp.stdio_write(message: str) needs { mcp.Sessions } {
     let stream = mcp.Sessions.open_stream(mcp.STDIO_SESSION, .Stdout)
     let _ = mcp.Sessions.emit(stream, message)
+    mcp.Sessions.drop_stream(stream)
+}
+
+/// Answers a 2026-07-28 request on stdio.
+priv fn mcp.stdio_modern(server: mcp.Server, msg: mcp.Incoming) needs { mcp.Features } {
+    let checked = try {
+        let meta = mcp.request_meta(msg)?
+        mcp.check_version(meta.version)?
+        meta
+    }
+    let meta = match checked {
+        .Ok(m) => m,
+        .Err(e) => {
+            mcp.stdio_write(mcp.error_response(msg.id, e))
+            return
+        },
+    }
+    let stream = mcp.Sessions.open_stream(mcp.STDIO_SESSION, .Stdout)
+    if msg.method == "subscriptions/listen" {
+        let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
+        let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
+        let filter = mcp.agreed_filter(server, asked, caps)
+        let ack = "{\"notifications\":${mcp.filter_json(filter)},\"_meta\":{\"io.modelcontextprotocol/subscriptionId\":${msg.id}}}"
+        let _ = mcp.Sessions.emit(stream, mcp.notification("notifications/subscriptions/acknowledged", ack))
+        // The stream stays until the client cancels the request.
+        mcp.Sessions.add_listener(stream, msg.id, filter)
+        return
+    }
+    let reply = mcp.handle_modern(server, stream, msg, meta)
+    let _ = mcp.Sessions.emit(stream, reply.body)
     mcp.Sessions.drop_stream(stream)
 }

@@ -10,8 +10,10 @@ namespace mcp
 pub enum mcp.Sink {
     /// Nowhere yet: messages wait in the stream until a client reads them.
     Detached
-    /// An SSE response on socket `fd`.
+    /// An SSE response on socket `fd`, its events carrying ids for `Last-Event-ID` (2025-11-25).
     Sse(i32)
+    /// An SSE response on socket `fd` without event ids (2026-07-28 streams can't be resumed).
+    Events(i32)
     /// Standard output, one message per line (stdio transport).
     Stdout
 }
@@ -32,10 +34,35 @@ priv struct StreamState {
     done: bool = false
 }
 
+/// The notification types a `subscriptions/listen` stream opted in to.
+@derive(Eq, std.Show)
+pub struct mcp.ListenFilter {
+    pub tools: bool = false
+    pub prompts: bool = false
+    pub resources: bool = false
+    /// URIs whose `notifications/resources/updated` the stream wants.
+    pub resource_uris: Vec<str> = []
+}
+
+/// A change the server tells listening clients about.
+pub enum mcp.Change {
+    ToolsList
+    PromptsList
+    ResourcesList
+    Resource(str)
+}
+
+priv struct Listener {
+    subscription_id: str
+    filter: mcp.ListenFilter
+}
+
 priv struct State {
     sessions: Map<str, SessionState> = Map.new()
     streams: Map<u64, StreamState> = Map.new()
     responses: Map<str, str> = Map.new()
+    cancelled: Set<str> = Set.new()
+    listeners: Map<u64, Listener> = Map.new()
     next_stream: u64 = 1
 }
 
@@ -90,11 +117,29 @@ pub shareable service mcp.Sessions {
     fn deliver(session: str, id: str, message: str);
     /// Takes the response to request `id`, if it has arrived.
     fn take_response(session: str, id: str) -> Option<str>;
+    /// Records that the client cancelled its request `id` (JSON text) on `session`.
+    fn cancel(session: str, id: str);
+    /// Whether request `id` on `session` was cancelled.
+    fn is_cancelled(session: str, id: str) -> bool;
+    /// Forgets a finished request's cancellation.
+    fn forget_request(session: str, id: str);
+    /// The key that signs `requestState` (32 bytes, random per process).
+    fn state_key() -> [u8; 32];
+    /// Makes `stream` a `subscriptions/listen` stream with `filter`, its notifications tagged with
+    /// `subscription_id` (JSON text).
+    fn add_listener(stream: u64, subscription_id: str, filter: mcp.ListenFilter);
+    /// The listen streams that want `change`, with their subscription ids.
+    fn listeners_for(change: mcp.Change) -> Vec<(u64, str)>;
+    /// Every session's standalone stream (2025-11-25 sessions with an open `GET`).
+    fn standalone_streams() -> Vec<u64>;
+    /// The listen stream opened by the request with `subscription_id`, or `0`.
+    fn listener_stream(subscription_id: str) -> u64;
 }
 
 /// Sessions in memory.
-pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio } {
+pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, std.sys.Random } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+    let key: [u8; 32] = mcp.random_key()
 
     fn open(session: str) {
         std.sync.Shared.with_mutex(state) { mut s => s.sessions.insert(session.clone(), SessionState {}) }
@@ -201,7 +246,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio }
             if sink is .Stdout { let _ = mcp.write_sink(sink, stream, seq, message) }
             (seq, sink)
         }
-        if seq > 0 && sink is .Sse && !mcp.write_sink(sink, stream, seq, message) {
+        if seq > 0 && (sink is .Sse | .Events) && !mcp.write_sink(sink, stream, seq, message) {
             std.sync.Shared.with_mutex(state) { mut s => mcp.set_sink(mut s, stream, .Detached) }
         }
         seq
@@ -212,7 +257,13 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio }
             mcp.set_sink(mut s, stream, .Detached)
             old
         }
-        if sink is .Sse(raw) {
+        let raw_fd = match sink {
+            .Sse(r) => r,
+            .Events(r) => r,
+            _ => -1,
+        }
+        if raw_fd >= 0 {
+            let raw = raw_fd
             let fd = std.os.from_raw(raw)
             std.sys.Net.shutdown_write(fd) ?? ()
             let _ = std.os.into_raw(move fd)
@@ -235,7 +286,10 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio }
         }
     }
     fn drop_stream(stream: u64) {
-        std.sync.Shared.with_mutex(state) { mut s => let _ = s.streams.remove(stream) }
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let _ = s.streams.remove(stream)
+            let _ = s.listeners.remove(stream)
+        }
     }
     fn is_detached(stream: u64) -> bool {
         std.sync.Shared.with_mutex(state) { mut s => mcp.sink_of(s, stream) is .Detached }
@@ -263,6 +317,61 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio }
     fn take_response(session: str, id: str) -> Option<str> {
         std.sync.Shared.with_mutex(state) { mut s => s.responses.remove("${session}\n${id}") }
     }
+    fn cancel(session: str, id: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.insert("${session}\n${id}") }
+    }
+    fn is_cancelled(session: str, id: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.cancelled.contains("${session}\n${id}") }
+    }
+    fn forget_request(session: str, id: str) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.cancelled.remove("${session}\n${id}") }
+    }
+    fn state_key() -> [u8; 32] { key }
+    fn add_listener(stream: u64, subscription_id: str, filter: mcp.ListenFilter) {
+        std.sync.Shared.with_mutex(state) { mut s => s.listeners.insert(stream, Listener { subscription_id: subscription_id.clone(), filter: filter.clone() }) }
+    }
+    fn listeners_for(change: mcp.Change) -> Vec<(u64, str)> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<(u64, str)> = []
+            for id in s.listeners.keys_view() {
+                let .Some(l) = s.listeners.get_view(id) else { continue }
+                if !s.streams.contains(id) { continue }
+                let wants = match change {
+                    .ToolsList => l.filter.tools,
+                    .PromptsList => l.filter.prompts,
+                    .ResourcesList => l.filter.resources,
+                    .Resource(uri) => l.filter.resource_uris.contains(uri),
+                }
+                if wants { out.push((id, l.subscription_id.clone())) }
+            }
+            out
+        }
+    }
+    fn listener_stream(subscription_id: str) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            for id in s.listeners.keys_view() {
+                if s.listeners.get_view(id) is .Some(l) && l.subscription_id == subscription_id { return id }
+            }
+            0u64
+        }
+    }
+    fn standalone_streams() -> Vec<u64> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<u64> = []
+            for id in s.sessions.keys_view() {
+                if s.sessions.get_view(id) is .Some(st) && st.standalone > 0 { out.push(st.standalone) }
+            }
+            out
+        }
+    }
+}
+
+/// 32 random bytes, or zeros when the system can't supply them.
+priv fn mcp.random_key() -> [u8; 32] needs { std.sys.Random } {
+    let out = [0u8; 32]
+    let bytes = std.sys.Random.bytes(32) ?? []
+    for i in 0..std.num.min(bytes.len(), 32) { out[i] = bytes[i] }
+    out
 }
 
 priv fn mcp.sink_of(s: State, stream: u64) -> mcp.Sink {
@@ -301,6 +410,7 @@ priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> b
             let line = "${message}\n"
             (try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())).is_ok()
         },
+        .Events(raw) => mcp.write_frame(raw, "data: ${message}\n\n"),
         .Sse(raw) => {
             let fd = std.os.from_raw(raw)
             let frame = mcp.sse_event(mcp.event_id(stream, seq), message)
@@ -309,4 +419,11 @@ priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> b
             ok
         },
     }
+}
+
+priv fn mcp.write_frame(raw: i32, frame: str) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let ok = (try std.sys.Net.send(fd, std.bytes.of_str(frame).view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+    ok
 }

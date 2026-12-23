@@ -5,8 +5,15 @@ namespace mcp
 /// The server's identity and the instructions it gives clients.
 pub struct mcp.Server {
     pub info: mcp.Implementation
-    /// Sent in the `initialize` result when not empty.
+    /// Sent in the `initialize` and `server/discover` results when not empty.
     pub instructions: str = ""
+    /// Whether the server tells clients when its tool, prompt and resource lists change (it
+    /// calls `mcp.notify_change`). Advertised as `listChanged`.
+    pub list_changed: bool = false
+    /// 2026-07-28 caching hint on list and read results: how long a client may reuse one.
+    pub ttl_ms: u64 = 0
+    /// 2026-07-28 caching hint: `"private"` (per authorization context) or `"public"`.
+    pub cache_scope: str = "private"
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -71,7 +78,8 @@ pub fn mcp.result_response(id: str, result: str) -> str {
 
 /// An error response to request `id` (JSON text; `"null"` when unknown).
 pub fn mcp.error_response(id: str, e: mcp.RpcError) -> str {
-    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}}}"
+    let data = if e.data.is_empty() { "" } else { ",\"data\":${e.data}" }
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}${data}}}"
 }
 
 /// Answers `msg` for `session`, sending any messages the handler makes on `stream`. Returns the
@@ -89,6 +97,11 @@ pub fn mcp.handle(server: mcp.Server, session: str, stream: u64, msg: mcp.Incomi
         .Request => {
             let ctx = mcp.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcp.progress_token(msg.params) }
             let result = try mcp.answer(server, ctx, msg.method, msg.params)
+            // The client doesn't want the response to a request it cancelled.
+            if mcp.Sessions.is_cancelled(session, msg.id) {
+                mcp.Sessions.forget_request(session, msg.id)
+                return ""
+            }
             match result {
                 .Ok(text) => mcp.result_response(msg.id, text),
                 .Err(e) => mcp.error_response(msg.id, e),
@@ -98,25 +111,27 @@ pub fn mcp.handle(server: mcp.Server, session: str, stream: u64, msg: mcp.Incomi
 }
 
 /// The capabilities this server advertises, from what its layers offer.
-pub fn mcp.capabilities() -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+    let lc = if server.list_changed { "true" } else { "false" }
     let parts: Vec<str> = ["\"logging\":{}"]
     let has_prompts = mcp.Prompts.list().len() > 0
     let has_resources = mcp.Resources.list().len() > 0 || mcp.Resources.templates().len() > 0
     if has_prompts || has_resources { parts.push("\"completions\":{}") }
-    if has_prompts { parts.push("\"prompts\":{\"listChanged\":false}") }
-    if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":false}") }
-    if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":false}") }
+    if has_prompts { parts.push("\"prompts\":{\"listChanged\":${lc}}") }
+    if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":${lc}}") }
+    if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":${lc}}") }
     "{${std.text.join(parts, ",")}}"
 }
 
-priv fn mcp.notified(session: str, method: str, _params: std.json.Value) {
-    // `notifications/initialized` needs no action, and cancellation isn't supported yet:
-    // a cancelled request runs to the end and its response is dropped by the client.
-    let _ = session
-    let _ = method
+/// Acts on a client notification. `notifications/cancelled` marks the request it names, so
+/// the handler can stop (`mcp.cancelled`) and no response is sent; the rest need no action.
+pub fn mcp.notified(session: str, method: str, params: std.json.Value) needs { mcp.Sessions } {
+    if method != "notifications/cancelled" { return }
+    let .Some(id) = params.get_view("requestId") else { return }
+    mcp.Sessions.cancel(session, id.encode())
 }
 
-priv fn mcp.progress_token(params: std.json.Value) -> str {
+pub fn mcp.progress_token(params: std.json.Value) -> str {
     let meta = params.get_view("_meta") ?? return ""
     match meta.get_view("progressToken") {
         .Some(t) => t.encode(),
@@ -133,7 +148,7 @@ priv fn mcp.required_str(params: std.json.Value, key: str) -> str fails { mcp.Rp
     mcp.str_param(params, key) ?? fail mcp.RpcError.invalid_params("missing string param \"${key}\"")
 }
 
-priv fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.json.Value) -> str needs { mcp.Features } fails { mcp.RpcError } {
+pub fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.json.Value) -> str needs { mcp.Features } fails { mcp.RpcError } {
     match method {
         "initialize" => mcp.initialize(server, ctx, params)?,
         "ping" => "{}",
@@ -205,7 +220,7 @@ priv fn mcp.initialize(server: mcp.Server, ctx: mcp.Ctx, params: std.json.Value)
         .None => "{}",
     }
     mcp.Sessions.set_client(ctx.session, version, caps)
-    let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcp.capabilities()},\"serverInfo\":${std.json.encode(server.info)}"
+    let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcp.capabilities(server)},\"serverInfo\":${std.json.encode(server.info)}"
     if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
     out.push("}")
     out
