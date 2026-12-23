@@ -483,8 +483,9 @@ let config = mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   ends gets a `terminated` envelope.
 - **Limits.** `max_subscriptions` in all and `max_per_url` per owner and URL, past which
   `events/subscribe` is `ResourceExhausted` (`-32025`).
-- `mcp.Webhooks.list()` describes the live subscriptions without their URLs, secrets or
-  arguments, for a health page.
+- `mcp.Webhooks.list()` describes the live subscriptions without their callback URLs or
+  secrets, for a health page. Their arguments are there to group by; whether to show them is
+  the program's call.
 - **Logging.** `mcp.Webhooks.Memory` logs to `std.Log` (target `mcp.webhooks`): each
   `events/subscribe` and `events/unsubscribe` with its arguments and outcome, each POST with its
   `webhook-id`, kind, attempt, outcome and duration, and each retry given up, suspension,

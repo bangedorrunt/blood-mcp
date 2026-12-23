@@ -64,10 +64,13 @@ pub struct mcp.WebhookCaller {
     pub event_ids: bool = false
 }
 
-/// What `/health`-style monitoring may show of a subscription: no URL, secret or arguments.
+/// What `/health`-style monitoring may show of a subscription: no callback URL or secret. Its
+/// arguments are there for the program to group by; whether to show them is its call.
 pub struct mcp.WebhookInfo {
     pub id: str
     pub name: str
+    /// The subscription's arguments, as JSON text.
+    pub arguments: str
     pub active: bool
     /// RFC 3339, or `""`.
     pub refresh_before: str
@@ -244,7 +247,7 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
             let out: Vec<mcp.WebhookInfo> = []
             for k in s.hooks.keys_view() {
                 if s.hooks.get_view(k) is .Some(h) {
-                    out.push(mcp.WebhookInfo { id: h.id.clone(), name: h.name.clone(), active: h.active, refresh_before: mcp.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
+                    out.push(mcp.WebhookInfo { id: h.id.clone(), name: h.name.clone(), arguments: h.arguments.encode(), active: h.active, refresh_before: mcp.rfc3339_ms(h.refresh_before), last_delivery_at: h.last_delivery_at.clone(), last_error: h.last_error.clone(), queued: h.queue.len() })
                 }
             }
             out
