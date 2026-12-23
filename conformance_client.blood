@@ -31,8 +31,8 @@ pub layer mcp.conformance_client.Answers: mcp.InputHandler {
     }
 }
 
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.conformance_client.Answers, http.TlsNone, http.DnsLookup } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Dns } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, mcp.conformance_client.Answers, http.TlsNone, http.DnsLookup } {
         let r = try mcp.conformance_client.run()
         match r {
             .Ok(_) => 0,
