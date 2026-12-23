@@ -24,6 +24,13 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
         },
     }
     if msg.method == "subscriptions/listen" {
+        let asked = msg.params.get_view("notifications") ?? std.json.Value.Null
+        let caps = std.json.Value.parse(meta.capabilities) ?? std.json.Value.Null
+        let declared = (caps.get_view("extensions") ?? std.json.Value.Null).get_view(mcp.TASKS_EXTENSION).is_some()
+        if asked.get_view("taskIds").is_some() && !declared {
+            write_response(fd, 400, "application/json", mcp.error_response(msg.id, mcp.tasks_required()), "")
+            return req.keep_alive
+        }
         mcp.listen(server, fd, msg)
         return false
     }
@@ -31,11 +38,16 @@ priv fn mcp.respond_modern(server: mcp.Server, config: mcp.HttpConfig, fd: i32, 
         write_head(fd, 200, SSE_HEAD)
         let stream = mcp.Sessions.open_stream("", .Events(fd))
         let reply = mcp.handle_modern(server, stream, msg, meta)
-        let _ = mcp.Sessions.emit(stream, reply.body)
+        if reply.status != 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
         mcp.Sessions.drop_stream(stream)
         return false
     }
-    let reply = mcp.handle_modern(server, 0, msg, meta)
+    // A `.Reply` sink lets a task-augmented call answer early with its `CreateTaskResult`.
+    let stream = mcp.Sessions.open_stream("", .Reply(fd))
+    let reply = mcp.handle_modern(server, stream, msg, meta)
+    mcp.Sessions.drop_stream(stream)
+    // The early answer closed the connection.
+    if reply.status == 0 { return false }
     write_response(fd, reply.status, "application/json", reply.body, "")
     req.keep_alive
 }
@@ -48,8 +60,9 @@ priv fn mcp.check_modern(req: HttpRequest, msg: mcp.Incoming) -> mcp.RequestMeta
     mcp.check_version(meta.version)?
     let method = header_of(req, "mcp-method") ?? fail mcp.mismatch("the Mcp-Method header is required")
     if method != msg.method { fail mcp.mismatch("Mcp-Method header '${method}' does not match body method '${msg.method}'") }
-    let name_field = if msg.method == "resources/read" { "uri" } else { "name" }
-    if msg.method == "tools/call" || msg.method == "prompts/get" || msg.method == "resources/read" {
+    let name_field = if msg.method == "resources/read" { "uri" } else if msg.method.starts_with("tasks/") { "taskId" } else { "name" }
+    if msg.method == "tools/call" || msg.method == "prompts/get" || msg.method == "resources/read"
+        || msg.method == "tasks/get" || msg.method == "tasks/update" || msg.method == "tasks/cancel" {
         let raw = header_of(req, "mcp-name") ?? fail mcp.mismatch("the Mcp-Name header is required for ${msg.method}")
         let name = mcp.decode_header_value(raw) ?? fail mcp.mismatch("the Mcp-Name header is not valid")
         let body_name = (msg.params.get_view(name_field) ?? std.json.Value.Null).as_str() ?? ""
@@ -169,6 +182,14 @@ priv fn mcp.listen(server: mcp.Server, fd: i32, msg: mcp.Incoming) needs { mcp.F
 /// The part of the requested filter this server honors.
 pub fn mcp.agreed_filter(server: mcp.Server, asked: std.json.Value, caps: std.json.Value) -> mcp.ListenFilter {
     let uris: Vec<str> = []
+    let task_ids: Vec<str> = []
+    if server.tasks {
+        if asked.get_view("taskIds") is .Some(list) {
+            for i in 0..list.len() {
+                if list.at_view(i) is .Some(item) && item.as_str() is .Some(t) { task_ids.push(t) }
+            }
+        }
+    }
     if caps.get_view("resources").is_some() {
         if asked.get_view("resourceSubscriptions") is .Some(list) {
             for i in 0..list.len() {
@@ -181,6 +202,7 @@ pub fn mcp.agreed_filter(server: mcp.Server, asked: std.json.Value, caps: std.js
         prompts: server.list_changed && caps.get_view("prompts").is_some() && mcp.flag(asked, "promptsListChanged"),
         resources: server.list_changed && caps.get_view("resources").is_some() && mcp.flag(asked, "resourcesListChanged"),
         resource_uris: uris,
+        task_ids,
     }
 }
 
@@ -197,6 +219,10 @@ pub fn mcp.filter_json(filter: mcp.ListenFilter) -> str {
     if !filter.resource_uris.is_empty() {
         let list = filter.resource_uris.map { u => std.json.encode(u) }
         parts.push("\"resourceSubscriptions\":[${std.text.join(list, ",")}]")
+    }
+    if !filter.task_ids.is_empty() {
+        let list = filter.task_ids.map { u => std.json.encode(u) }
+        parts.push("\"taskIds\":[${std.text.join(list, ",")}]")
     }
     "{${std.text.join(parts, ",")}}"
 }

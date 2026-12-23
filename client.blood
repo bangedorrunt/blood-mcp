@@ -151,7 +151,13 @@ priv fn mcp.Client.initialize(mut c: mcp.Client) needs { mcp.ClientIo } fails { 
 pub fn mcp.Client.close(c: mcp.Client) needs { mcp.ClientIo } {
     if c.session.is_empty() { return }
     let req = mcp.base_request(c, .Delete)
-    let _ = try mcp.exchange_once(c, req)
+    // A server may refuse with 405 (it doesn't let clients end sessions); that isn't a failure.
+    let _ = mcp.exchange_once(c, req) catch {
+        e => {
+            mcp.warn("ending the session failed: ${std.text.show(e)}")
+            (0u16, "", "")
+        },
+    }
 }
 
 /// Every tool, across pages. Leaves out (with a warning on standard error) a tool whose
@@ -231,11 +237,21 @@ pub fn mcp.Client.get_prompt(mut c: mcp.Client, name: str, args: Map<str, str>) 
     }
 }
 
-/// Completions for argument `argument` of prompt (`ref_type: "ref/prompt"`) or resource
-/// template (`"ref/resource"`) `ref_name`.
-pub fn mcp.Client.complete(mut c: mcp.Client, ref_type: str, ref_name: str, argument: str, value: str) -> mcp.Completion needs { mcp.ClientIo } fails { mcp.ClientError } {
-    let key = if ref_type == "ref/resource" { "uri" } else { "name" }
-    let params = "{\"ref\":{\"type\":${std.json.encode(ref_type)},\"${key}\":${std.json.encode(ref_name)}},\"argument\":{\"name\":${std.json.encode(argument)},\"value\":${std.json.encode(value)}}}"
+/// What `completion/complete` completes an argument of.
+pub enum mcp.CompletionRef {
+    /// A prompt, by name.
+    Prompt(str)
+    /// A resource template, by URI template.
+    Resource(str)
+}
+
+/// Completions for argument `argument` of `target`, whose value so far is `value`.
+pub fn mcp.Client.complete(mut c: mcp.Client, target: mcp.CompletionRef, argument: str, value: str) -> mcp.Completion needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let reference = match target {
+        .Prompt(name) => "{\"type\":\"ref/prompt\",\"name\":${std.json.encode(name)}}",
+        .Resource(uri) => "{\"type\":\"ref/resource\",\"uri\":${std.json.encode(uri)}}",
+    }
+    let params = "{\"ref\":${reference},\"argument\":{\"name\":${std.json.encode(argument)},\"value\":${std.json.encode(value)}}}"
     let result = c.request("completion/complete", params)?
     std.json.decode<mcp.Completion>((result.get_view("completion") ?? std.json.Value.Null).encode()) catch {
         e => fail mcp.ClientError.Protocol { detail: "completion/complete result: ${e.format()}" },
@@ -367,7 +383,7 @@ priv fn mcp.standalone_headers(c: mcp.Client) -> Vec<(str, str)> {
 /// Reads the session's standalone SSE stream, answering the server's requests, until the task
 /// is cancelled or the server closes it. Cleartext only: this runs in its own task, and the
 /// TLS layer can't cross into one.
-priv fn mcp.listen_standalone(url: str, headers: Vec<(str, str)>, ready: std.sync.Atomic<u64>) needs { mcp.InputHandler, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
+priv fn mcp.listen_standalone(url: str, headers: Vec<(str, str)>, ready: std.sync.Atomic<u64>) needs { mcp.InputHandler, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Dns } {
     // `ready` is 1 once the stream is open, 2 when there is none.
     if !url.starts_with("http://") {
         ready.store(2, .SeqCst)
@@ -378,13 +394,9 @@ priv fn mcp.listen_standalone(url: str, headers: Vec<(str, str)>, ready: std.syn
         for (n, v) in headers {
             req = (try req.clone().with_header(n, v)).ok() ?? req
         }
-        let _ = try {
-            let s = http.HttpStream.open(req, mcp.stream_config()) catch {
-                e => {
-                    ready.store(2, .SeqCst)
-                    fail e
-                },
-            }
+        // The stream ending, by failure or by the call's cancelling this task, ends the listener.
+        try {
+            let s = http.HttpStream.open(req, mcp.stream_config())?
             defer http.HttpStream.close(move s)
             if !s.is_ok() {
                 ready.store(2, .SeqCst)
@@ -395,12 +407,15 @@ priv fn mcp.listen_standalone(url: str, headers: Vec<(str, str)>, ready: std.syn
             while s.next_sse(mut parser)? is .Some(event) {
                 if mcp.is_server_request(event.data) { mcp.answer_on(url, headers, event.data) }
             }
+        } catch {
+            // The server refused the stream, or it broke: either way there's none to read.
+            http.ClientError.Request { .. } | http.ClientError.Response { .. } => ready.store(2, .SeqCst),
         }
     }
 }
 
 /// Answers a server request with a POST to `url`.
-priv fn mcp.answer_on(url: str, headers: Vec<(str, str)>, data: str) needs { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+priv fn mcp.answer_on(url: str, headers: Vec<(str, str)>, data: str) needs { mcp.InputHandler, std.sys.Stdio, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } {
     let v = std.json.Value.parse(data) ?? return
     let id = (v.get_view("id") ?? std.json.Value.Null).encode()
     let method = (v.get_view("method") ?? std.json.Value.Null).as_str() ?? ""
@@ -415,10 +430,12 @@ priv fn mcp.answer_on(url: str, headers: Vec<(str, str)>, data: str) needs { mcp
         let value = if n == "Accept" { "application/json, text/event-stream" } else { v.clone() }
         req = (try req.clone().with_header(n, value)).ok() ?? req
     }
-    let _ = try {
+    try {
         let s = http.HttpStream.open(req, mcp.stream_config())?
         defer http.HttpStream.close(move s)
         let _ = s.read_all_bytes()?
+    } catch {
+        e => mcp.warn("answering the server's ${method} request failed: ${std.text.show(e)}"),
     }
 }
 
@@ -708,5 +725,10 @@ priv fn mcp.answer_server_request(c: mcp.Client, data: str) needs { mcp.ClientIo
     }
     let req = mcp.base_request(c, .Post).with_json_body(body)
     let req = (try req.clone().with_header("Accept", "application/json, text/event-stream")).ok() ?? req
-    let _ = try mcp.exchange_once(c, req)
+    let _ = mcp.exchange_once(c, req) catch {
+        e => {
+            mcp.warn("answering the server's ${method} request failed: ${std.text.show(e)}")
+            (0u16, "", "")
+        },
+    }
 }

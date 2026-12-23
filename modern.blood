@@ -77,8 +77,11 @@ pub struct mcp.ModernReply {
 
 /// Answers a stateless request whose `_meta` is `meta` (already checked with `request_meta`
 /// and `check_version`). The handler's messages go out on `stream`.
-pub fn mcp.handle_modern(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> mcp.ModernReply needs { mcp.Features } {
+///
+/// A status of `0` means the response already went out: the request became a task.
+pub fn mcp.handle_modern(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> mcp.ModernReply needs { mcp.Features, std.sys.Clock } {
     let r = try mcp.modern_result(server, stream, msg, meta)
+    if stream > 0 && mcp.Sessions.replied(stream) { return mcp.ModernReply { status: 0, body: "" } }
     match r {
         .Ok(text) => mcp.ModernReply { status: 200, body: mcp.result_response(msg.id, text) },
         .Err(e) => mcp.ModernReply { status: mcp.status_for(e.code), body: mcp.error_response(msg.id, e) },
@@ -99,6 +102,7 @@ priv fn mcp.modern_method(method: str) -> bool {
     method == "server/discover" || method == "tools/list" || method == "tools/call"
         || method == "resources/list" || method == "resources/templates/list" || method == "resources/read"
         || method == "prompts/list" || method == "prompts/get" || method == "completion/complete"
+        || method == "tasks/get" || method == "tasks/update" || method == "tasks/cancel"
 }
 
 /// The methods whose results carry caching hints.
@@ -112,9 +116,10 @@ priv fn mcp.may_ask(method: str) -> bool {
     method == "tools/call" || method == "prompts/get" || method == "resources/read"
 }
 
-priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> str needs { mcp.Features } fails { mcp.RpcError } {
+priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, meta: mcp.RequestMeta) -> str needs { mcp.Features, std.sys.Clock } fails { mcp.RpcError } {
     let method = msg.method
     if !mcp.modern_method(method) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
+    if method.starts_with("tasks/") && !server.tasks { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" } }
     let needed = mcp.method_capability(method)
     if !needed.is_empty() {
         let caps = std.json.Value.parse(mcp.capabilities(server)) ?? std.json.Value.Null
@@ -144,12 +149,28 @@ priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, me
         log_level: meta.log_level.clone(),
         input_responses: responses,
         request_state: state,
+        task_ttl_ms: if server.tasks { server.task_ttl_ms } else { 0 },
+        task_poll_ms: server.task_poll_ms,
+        server_info: std.json.encode(server.info),
     }
     let result = if method == "server/discover" {
         mcp.discover_result(server)
+    } else if method.starts_with("tasks/") {
+        mcp.task_method(ctx, method, msg.params)?
+    } else if method == "tools/call" && server.tasks && mcp.runs_as_task(server, ctx, msg.params)? {
+        let tctx = mcp.start_task(ctx)?
+        let outcome = try mcp.answer(server, tctx, method, msg.params)
+        mcp.finish_task(tctx.task_id, outcome)
+        return ""
     } else {
         mcp.answer(server, ctx, method, msg.params) catch {
             mcp.RpcError { code, message, data } => {
+                // A handler that started its task already answered: record how it ended.
+                let task = if stream > 0 { mcp.Sessions.stream_task(stream) } else { "" }
+                if !task.is_empty() {
+                    mcp.finish_task(task, .Err(mcp.RpcError { code, message, data }))
+                    return ""
+                }
                 if code == mcp.INPUT_REQUIRED {
                     if !mcp.may_ask(method) { fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "${method} can't ask the client for input" } }
                     return mcp.input_required_result(server, data)?
@@ -158,6 +179,11 @@ priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, me
                 fail mcp.RpcError { code, message, data }
             },
         }
+    }
+    let task = if stream > 0 { mcp.Sessions.stream_task(stream) } else { "" }
+    if !task.is_empty() {
+        mcp.finish_task(task, .Ok(result))
+        return ""
     }
     let extra = "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}"
     if mcp.cacheable(method) {
@@ -193,4 +219,18 @@ priv fn mcp.input_required_result(server: mcp.Server, data: str) -> str needs { 
     if !state.is_empty() { out.push(",\"requestState\":${std.json.encode(mcp.sign_state(mcp.Sessions.state_key(), state))}") }
     out.push(",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}}")
     out
+}
+
+/// Whether a `tools/call` runs as a task from the start: the tool supports tasks, isn't one that
+/// starts its task itself, and the client declared the extension. A tool that requires a task
+/// fails `-32021` for a client that didn't.
+priv fn mcp.runs_as_task(server: mcp.Server, ctx: mcp.Ctx, params: std.json.Value) -> bool needs { mcp.Tools } fails { mcp.RpcError } {
+    let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? ""
+    let support = mcp.task_support(name)
+    if support == "forbidden" || support.is_empty() { return false }
+    if !mcp.client_has_tasks(ctx) {
+        if support == "required" { fail mcp.tasks_required() }
+        return false
+    }
+    !server.deferred_task_tools.contains(name)
 }

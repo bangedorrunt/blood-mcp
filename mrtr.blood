@@ -88,6 +88,11 @@ pub fn mcp.ask_all(ctx: mcp.Ctx, requests: Vec<(str, mcp.InputRequest)>, state: 
             data: "{\"requiredCapabilities\":{${std.text.join(parts, ",")}}}",
         }
     }
+    if !ctx.task_id.is_empty() {
+        let got = mcp.task_inputs(ctx, missing)?
+        got.for_each { k, v => answers.insert(k.clone(), v.clone()) }
+        return answers
+    }
     if !ctx.modern {
         for (key, r) in missing {
             let v = mcp.request(ctx, r.method(), r.params(), mcp.DEFAULT_REQUEST_TIMEOUT_MS)?

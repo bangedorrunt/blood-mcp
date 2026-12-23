@@ -103,6 +103,12 @@ pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs
 /// Whether the client cancelled the request (`notifications/cancelled`). A long handler can
 /// check it and stop early; the server sends no response for a cancelled request either way.
 pub fn mcp.cancelled(ctx: mcp.Ctx) -> bool needs { mcp.Sessions } {
+    if !ctx.task_id.is_empty() {
+        return match mcp.Sessions.task_get(ctx.task_id) {
+            .Some(t) => t.status == "cancelled",
+            .None => true,
+        }
+    }
     mcp.Sessions.is_cancelled(ctx.session, ctx.request_id)
 }
 
@@ -121,6 +127,13 @@ pub fn mcp.notify_change(change: mcp.Change) needs { mcp.Sessions } {
         .PromptsList => ("notifications/prompts/list_changed", ""),
         .ResourcesList => ("notifications/resources/list_changed", ""),
         .Resource(uri) => ("notifications/resources/updated", "\"uri\":${std.json.encode(uri)}"),
+        .Task(id) => {
+            let fields = match mcp.Sessions.task_get(id) {
+                .Some(t) => mcp.task_fields(t),
+                .None => "\"taskId\":${std.json.encode(id)}",
+            }
+            ("notifications/tasks", fields)
+        },
     }
     let legacy = mcp.notification(method, "{${params}}")
     match change {
@@ -130,6 +143,7 @@ pub fn mcp.notify_change(change: mcp.Change) needs { mcp.Sessions } {
                 if stream > 0 { let _ = mcp.Sessions.emit(stream, legacy) }
             }
         },
+        .Task(_) => (),
         _ => {
             for stream in mcp.Sessions.standalone_streams() { let _ = mcp.Sessions.emit(stream, legacy) }
         },

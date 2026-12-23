@@ -122,6 +122,6 @@ priv fn mcp.stdio_modern(server: mcp.Server, msg: mcp.Incoming) needs { mcp.Feat
         return
     }
     let reply = mcp.handle_modern(server, stream, msg, meta)
-    let _ = mcp.Sessions.emit(stream, reply.body)
+    if reply.status > 0 { let _ = mcp.Sessions.emit(stream, reply.body) }
     mcp.Sessions.drop_stream(stream)
 }

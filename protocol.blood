@@ -37,6 +37,15 @@ pub struct mcp.ToolAnnotations {
     @std.Json(rename: "openWorldHint", omit_empty: true) pub open_world: Option<bool> = .None
 }
 
+/// How a tool may run (2025-11-25 `execution`).
+@derive(std.Json)
+pub struct mcp.ToolExecution {
+    /// `"forbidden"`, `"optional"` or `"required"`: whether a call may run as a task (Tasks
+    /// extension). A server with tasks on runs `optional` and `required` tools as tasks for
+    /// clients that declare the extension; `required` ones fail `-32021` for the rest.
+    @std.Json(rename: "taskSupport") pub task_support: str = "forbidden"
+}
+
 /// A tool as `tools/list` describes it. `input_schema` and `output_schema` hold JSON Schema
 /// documents as JSON text.
 @derive(std.Json)
@@ -47,6 +56,7 @@ pub struct mcp.Tool {
     @std.Json(rename: "inputSchema", raw: true) pub input_schema: str = "{\"type\":\"object\"}"
     @std.Json(rename: "outputSchema", raw: true, omit_empty: true) pub output_schema: str = ""
     @std.Json(omit_empty: true) pub annotations: Option<mcp.ToolAnnotations> = .None
+    @std.Json(omit_empty: true) pub execution: Option<mcp.ToolExecution> = .None
 }
 
 /// The contents of a resource: `text`, or `blob` (base64) for binary data.

@@ -14,6 +14,8 @@ pub enum mcp.Sink {
     Sse(i32)
     /// An SSE response on socket `fd` without event ids (2026-07-28 streams can't be resumed).
     Events(i32)
+    /// A plain JSON response on socket `fd`, written once by `reply`; other messages are kept.
+    Reply(i32)
     /// Standard output, one message per line (stdio transport).
     Stdout
 }
@@ -32,6 +34,7 @@ priv struct StreamState {
     sink: mcp.Sink
     events: Vec<str> = []
     done: bool = false
+    replied: bool = false
 }
 
 /// The notification types a `subscriptions/listen` stream opted in to.
@@ -42,6 +45,8 @@ pub struct mcp.ListenFilter {
     pub resources: bool = false
     /// URIs whose `notifications/resources/updated` the stream wants.
     pub resource_uris: Vec<str> = []
+    /// Tasks whose `notifications/tasks` the stream wants.
+    pub task_ids: Vec<str> = []
 }
 
 /// A change the server tells listening clients about.
@@ -50,11 +55,40 @@ pub enum mcp.Change {
     PromptsList
     ResourcesList
     Resource(str)
+    /// A task's status changed.
+    Task(str)
 }
 
 priv struct Listener {
     subscription_id: str
     filter: mcp.ListenFilter
+}
+
+/// A task of the Tasks extension (`io.modelcontextprotocol/tasks`).
+@derive(std.Show)
+pub struct mcp.TaskState {
+    pub id: str
+    /// `working`, `input_required`, `completed`, `failed` or `cancelled`.
+    pub status: str = "working"
+    pub status_message: str = ""
+    pub created_at: str
+    pub updated_at: str
+    pub ttl_ms: u64
+    pub poll_ms: u64 = 500
+    /// When it expires, in `std.sys.Clock.now` nanoseconds.
+    pub expires_ns: u64
+    /// The result (JSON text) once `completed`, the error object once `failed`.
+    pub result: str = ""
+    pub error: str = ""
+    /// Outstanding input requests, by key (each JSON text).
+    pub input_requests: Map<str, str> = Map.new()
+    /// The client's answers so far, by key (each JSON text).
+    pub responses: Map<str, str> = Map.new()
+}
+
+/// Whether `status` ends a task.
+pub fn mcp.terminal(status: str) -> bool {
+    status == "completed" || status == "failed" || status == "cancelled"
 }
 
 priv struct State {
@@ -63,6 +97,8 @@ priv struct State {
     responses: Map<str, str> = Map.new()
     cancelled: Set<str> = Set.new()
     listeners: Map<u64, Listener> = Map.new()
+    tasks: Map<str, mcp.TaskState> = Map.new()
+    stream_tasks: Map<u64, str> = Map.new()
     next_stream: u64 = 1
 }
 
@@ -101,6 +137,11 @@ pub shareable service mcp.Sessions {
     fn emit(stream: u64, message: str) -> u64;
     /// Stops writing `stream` to its sink; later messages wait for a reconnect.
     fn detach(stream: u64);
+    /// Sends the response `message` before the handler finishes (a task's `CreateTaskResult`),
+    /// and closes the connection. Answers whether it went out.
+    fn reply(stream: u64, message: str) -> bool;
+    /// Whether `reply` already answered on `stream`.
+    fn replied(stream: u64) -> bool;
     /// Marks `stream` as finished: it will get no more messages.
     fn finish(stream: u64);
     /// Messages on `stream` after sequence number `after`.
@@ -134,10 +175,30 @@ pub shareable service mcp.Sessions {
     fn standalone_streams() -> Vec<u64>;
     /// The listen stream opened by the request with `subscription_id`, or `0`.
     fn listener_stream(subscription_id: str) -> u64;
+    /// Stores a new task.
+    fn task_put(task: mcp.TaskState);
+    /// The task `id`, unless it doesn't exist or has expired.
+    fn task_get(id: str) -> Option<mcp.TaskState>;
+    /// Replaces the task `id` with what `f` makes of it, unless it's already over. Answers
+    /// whether it changed.
+    fn task_finish(id: str, status: str, result: str, error: str, message: str) -> bool;
+    /// Marks the task as waiting for `requests` (key to request JSON text).
+    fn task_await(id: str, requests: Map<str, str>);
+    /// Delivers answers to the task's outstanding requests; unknown keys are ignored. When none
+    /// are left, the task is `working` again.
+    fn task_update(id: str, responses: Map<str, str>);
+    /// Cancels the task unless it's over.
+    fn task_cancel(id: str);
+    /// A new unguessable id: 128 random bits as hex.
+    fn new_id() -> str;
+    /// Records that the request on `stream` became task `id`.
+    fn set_stream_task(stream: u64, id: str);
+    /// The task the request on `stream` became, or `""`.
+    fn stream_task(stream: u64) -> str;
 }
 
 /// Sessions in memory.
-pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, std.sys.Random } {
+pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, std.sys.Random, std.sys.Clock } {
     let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
     let key: [u8; 32] = mcp.random_key()
 
@@ -251,6 +312,38 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, 
         }
         seq
     }
+    fn reply(stream: u64, message: str) -> bool {
+        let sink = std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.remove(stream) else { return mcp.Sink.Detached }
+            let sink = st.sink
+            st.replied = true
+            st.sink = .Detached
+            s.streams.insert(stream, st)
+            sink
+        }
+        match sink {
+            .Reply(raw) => {
+                let ok = mcp.write_frame(raw, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${message.len()}\r\nConnection: close\r\n\r\n${message}")
+                mcp.shutdown_raw(raw)
+                ok
+            },
+            .Events(raw) => {
+                let ok = mcp.write_frame(raw, "data: ${message}\n\n")
+                mcp.shutdown_raw(raw)
+                ok
+            },
+            .Stdout => mcp.write_sink(.Stdout, stream, 0, message),
+            _ => false,
+        }
+    }
+    fn replied(stream: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.streams.get_view(stream) {
+                .Some(st) => st.replied,
+                .None => false,
+            }
+        }
+    }
     fn detach(stream: u64) {
         let sink = std.sync.Shared.with_mutex(state) { mut s =>
             let old = mcp.sink_of(s, stream)
@@ -289,6 +382,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, 
         std.sync.Shared.with_mutex(state) { mut s =>
             let _ = s.streams.remove(stream)
             let _ = s.listeners.remove(stream)
+            let _ = s.stream_tasks.remove(stream)
         }
     }
     fn is_detached(stream: u64) -> bool {
@@ -341,6 +435,7 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, 
                     .PromptsList => l.filter.prompts,
                     .ResourcesList => l.filter.resources,
                     .Resource(uri) => l.filter.resource_uris.contains(uri),
+                    .Task(id) => l.filter.task_ids.contains(id),
                 }
                 if wants { out.push((id, l.subscription_id.clone())) }
             }
@@ -354,6 +449,91 @@ pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio, 
             }
             0u64
         }
+    }
+    fn task_put(task: mcp.TaskState) {
+        std.sync.Shared.with_mutex(state) { mut s => s.tasks.insert(task.id.clone(), task.clone()) }
+    }
+    fn task_get(id: str) -> Option<mcp.TaskState> {
+        let now = std.sys.Clock.now()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(t) = s.tasks.get_cloned(id) else { return Option<mcp.TaskState>.None }
+            if t.ttl_ms > 0 && now > t.expires_ns {
+                let _ = s.tasks.remove(id)
+                return Option<mcp.TaskState>.None
+            }
+            .Some(t)
+        }
+    }
+    fn task_finish(id: str, status: str, result: str, error: str, message: str) -> bool {
+        let at = mcp.now_text()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(t) = s.tasks.remove(id) else { return false }
+            if mcp.terminal(t.status) {
+                s.tasks.insert(id.clone(), t)
+                return false
+            }
+            t.status = status.clone()
+            t.result = result.clone()
+            t.error = error.clone()
+            t.status_message = message.clone()
+            t.input_requests = Map.new()
+            t.updated_at = at
+            s.tasks.insert(id.clone(), t)
+            true
+        }
+    }
+    fn task_await(id: str, requests: Map<str, str>) {
+        let at = mcp.now_text()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(t) = s.tasks.remove(id) else { return }
+            if !mcp.terminal(t.status) {
+                requests.for_each { k, v =>
+                    if !t.responses.contains(k) { t.input_requests.insert(k.clone(), v.clone()) }
+                }
+                if !t.input_requests.is_empty() { t.status = "input_required" }
+                t.updated_at = at
+            }
+            s.tasks.insert(id.clone(), t)
+        }
+    }
+    fn task_update(id: str, responses: Map<str, str>) {
+        let at = mcp.now_text()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(t) = s.tasks.remove(id) else { return }
+            responses.for_each { k, v =>
+                if t.input_requests.contains(k) {
+                    let _ = t.input_requests.remove(k)
+                    t.responses.insert(k.clone(), v.clone())
+                }
+            }
+            if t.status == "input_required" && t.input_requests.is_empty() {
+                t.status = "working"
+                t.updated_at = at
+            }
+            s.tasks.insert(id.clone(), t)
+        }
+    }
+    fn task_cancel(id: str) {
+        let at = mcp.now_text()
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(t) = s.tasks.remove(id) else { return }
+            if !mcp.terminal(t.status) {
+                t.status = "cancelled"
+                t.input_requests = Map.new()
+                t.updated_at = at
+            }
+            s.tasks.insert(id.clone(), t)
+        }
+    }
+    fn new_id() -> str {
+        let bytes = std.sys.Random.bytes(16) ?? [0u8; 16].to_vec()
+        std.enc.hex_str_in(bytes.view_of(), .Lower)
+    }
+    fn set_stream_task(stream: u64, id: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.stream_tasks.insert(stream, id.clone()) }
+    }
+    fn stream_task(stream: u64) -> str {
+        std.sync.Shared.with_mutex(state) { mut s => s.stream_tasks.get_cloned(stream) ?? "" }
     }
     fn standalone_streams() -> Vec<u64> {
         std.sync.Shared.with_mutex(state) { mut s =>
@@ -411,6 +591,7 @@ priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> b
             (try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())).is_ok()
         },
         .Events(raw) => mcp.write_frame(raw, "data: ${message}\n\n"),
+        .Reply(_) => true,
         .Sse(raw) => {
             let fd = std.os.from_raw(raw)
             let frame = mcp.sse_event(mcp.event_id(stream, seq), message)
@@ -426,4 +607,15 @@ priv fn mcp.write_frame(raw: i32, frame: str) -> bool needs { std.sys.Net } {
     let ok = (try std.sys.Net.send(fd, std.bytes.of_str(frame).view_of())).is_ok()
     let _ = std.os.into_raw(move fd)
     ok
+}
+
+/// The wall-clock time as RFC 3339 text.
+pub fn mcp.now_text() -> str needs { std.sys.Clock } {
+    std.time.format_rfc3339(std.sys.Clock.wall())
+}
+
+priv fn mcp.shutdown_raw(raw: i32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    std.sys.Net.shutdown_write(fd) ?? ()
+    let _ = std.os.into_raw(move fd)
 }

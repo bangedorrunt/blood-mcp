@@ -158,3 +158,40 @@ test "legacy: a cancelled request gets no response" {
         assert next == "{\"jsonrpc\":\"2.0\",\"id\":11,\"result\":{}}"
     }
 }
+
+const TASK_META: str = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}}}"
+
+/// Answers a request from a client that declared the Tasks extension, with the id of the task
+/// the request became (or `""`).
+priv fn task_call(id: u64, method: str, params: str) -> (mcp.ModernReply, str) needs { mcp.Features } fails { mcp.RpcError } {
+    let msg = mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":\"${method}\",\"params\":{${params}${TASK_META}}}")?
+    let meta = mcp.request_meta(msg)?
+    let stream = mcp.Sessions.open_stream("", .Detached)
+    let reply = mcp.handle_modern(mcp.conformance.server(), stream, msg, meta)
+    let task = mcp.Sessions.stream_task(stream)
+    mcp.Sessions.drop_stream(stream)
+    (reply, task)
+}
+
+test "tasks: a task-augmented call answers early, then tasks/get has its result" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        // The CreateTaskResult went to the stream's sink, so there's nothing left to answer.
+        let (started, id) = task_call(1, "tools/call", "\"name\":\"slow_compute\",\"arguments\":{\"seconds\":0},")?
+        assert started.status == 0
+        assert !id.is_empty()
+        let got = std.json.Value.parse(task_call(2, "tasks/get", "\"taskId\":${std.json.encode(id)},")?.0.body)?.get("result")?
+        assert got.get("status")?.as_str() == .Some("completed")
+        assert got.get("result")?.get("resultType")?.as_str() == .Some("complete")
+        let (unknown, _) = task_call(3, "tasks/get", "\"taskId\":\"nope\",")?
+        assert unknown.body.contains("\"code\":-32602")
+    }
+}
+
+test "tasks: a tool that requires a task refuses a client without the extension" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = modern("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"failing_job\",${META}}}")?
+        assert r.status == 400
+        assert r.body.contains("\"code\":-32021")
+        assert r.body.contains("io.modelcontextprotocol/tasks")
+    }
+}

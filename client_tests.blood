@@ -65,7 +65,7 @@ priv fn session(port: u16, preferred: str) -> Seen needs { mcp.ClientIo } fails 
     args.insert("arg1", "a")
     args.insert("arg2", "b")
     let prompt = c.get_prompt("test_prompt_with_arguments", args)?
-    let completion = c.complete("ref/prompt", "test_prompt_with_arguments", "arg1", "pa")?
+    let completion = c.complete(.Prompt("test_prompt_with_arguments"), "arg1", "pa")?
     let missing = try c.call_tool("nope", std.json.Value.Null)
     let code = match missing {
         .Ok(_) => 0,
@@ -101,7 +101,7 @@ test "client: negotiates 2026-07-28 with this server and drives MRTR" {
         let .Ok(seen) = r else { return assert false }
         assert seen.version == "2026-07-28"
         assert !seen.session
-        assert seen.tools == 28
+        assert seen.tools == 35
         assert seen.text == "This is a simple text response for testing."
         assert seen.elicited == "Hello, Ada!"
         assert seen.sampled == "hello Ada (roots: file:///work)"
@@ -127,7 +127,7 @@ test "client: pinned to 2025-11-25 it initializes and answers requests on the st
         let .Ok(seen) = r else { return assert false }
         assert seen.version == "2025-11-25"
         assert seen.session
-        assert seen.tools == 28
+        assert seen.tools == 35
         assert seen.elicited == "User response: action=accept, content={\"username\":\"Ada\",\"email\":\"Ada\"}"
         assert seen.sampled == "LLM response: hello"
         assert seen.error_code == -32602

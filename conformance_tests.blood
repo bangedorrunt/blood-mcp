@@ -44,6 +44,7 @@ priv fn grade(version: str, args: Vec<str>) -> (i64, str) needs { testcontainers
     }
 }
 
+@timeout(ms: 900000)
 test "conformance: the 2025-11-25 server scenarios pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
         if !testcontainers.available() { return }
@@ -54,6 +55,7 @@ test "conformance: the 2025-11-25 server scenarios pass" {
     }
 }
 
+@timeout(ms: 900000)
 test "conformance: SSE polling resumes a closed stream (SEP-1699)" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
         if !testcontainers.available() { return }
@@ -65,15 +67,38 @@ test "conformance: SSE polling resumes a closed stream (SEP-1699)" {
     }
 }
 
+@timeout(ms: 900000)
 test "conformance: the 2026-07-28 server requirements pass" {
     provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
         if !testcontainers.available() { return }
         ensure_kit_image(MODERN_KIT_VERSION)?
         let (code, output) = grade(MODERN_KIT_VERSION, ["--requirements", "2026-07-28"])?
-        if code != 0 { let _ = dbg(output.clone()) }
+        let _ = dbg(output.clone())
         assert code == 0
         // Every scenario the revision requires passes; the extensions' are graded on their own.
         assert output.contains("\n✓ server-stateless:")
         assert output.contains("\n✓ input-required-result-multi-round:")
+    }
+}
+
+/// The Tasks extension's scenarios. The kit grades extensions only when named, so each runs
+/// with `--force`. `tasks-status-notifications` is in the list though the kit skips it for now.
+const TASK_SCENARIOS: [str; 10] = [
+    "tasks-lifecycle", "tasks-capability-negotiation", "tasks-wire-fields", "tasks-request-state-removal",
+    "tasks-mrtr-input", "tasks-request-headers", "tasks-dispatch-and-envelope", "tasks-status-notifications",
+    "tasks-required-task-error", "tasks-mrtr-composition",
+]
+
+@timeout(ms: 1800000)
+test "conformance: the Tasks extension scenarios pass" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        if !testcontainers.available() { return }
+        ensure_kit_image(MODERN_KIT_VERSION)?
+        for scenario in TASK_SCENARIOS {
+            let (code, output) = grade(MODERN_KIT_VERSION, ["--scenario", scenario.clone(), "--force", "--spec-version", "2026-07-28"])?
+            if code != 0 || !output.contains(", 0 failed") { let _ = dbg(output.clone()) }
+            assert code == 0
+            assert output.contains(", 0 failed")
+        }
     }
 }

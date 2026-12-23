@@ -14,6 +14,13 @@ pub struct mcp.Server {
     pub ttl_ms: u64 = 0
     /// 2026-07-28 caching hint: `"private"` (per authorization context) or `"public"`.
     pub cache_scope: str = "private"
+    /// Whether the server offers the Tasks extension (`io.modelcontextprotocol/tasks`).
+    pub tasks: bool = false
+    /// How long a finished task stays readable, and the poll interval it suggests.
+    pub task_ttl_ms: u64 = 600_000
+    pub task_poll_ms: u64 = 500
+    /// Task-supporting tools that start their task themselves, with `mcp.start_task`.
+    pub deferred_task_tools: Vec<str> = []
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -39,7 +46,7 @@ pub struct mcp.Incoming {
 }
 
 /// Everything a server needs while it answers.
-pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Sessions }
+pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Sessions, std.sys.Clock }
 
 /// Parses one JSON-RPC message. Fails `PARSE_ERROR` for text that isn't JSON and
 /// `INVALID_REQUEST` for JSON that isn't a JSON-RPC 2.0 message. Batches aren't part of MCP
@@ -120,6 +127,7 @@ pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resour
     if has_prompts { parts.push("\"prompts\":{\"listChanged\":${lc}}") }
     if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":${lc}}") }
     if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":${lc}}") }
+    if server.tasks { parts.push("\"extensions\":{\"io.modelcontextprotocol/tasks\":{}}") }
     "{${std.text.join(parts, ",")}}"
 }
 

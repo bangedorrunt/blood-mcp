@@ -1,0 +1,142 @@
+/// The Tasks extension (`io.modelcontextprotocol/tasks`, 2026-07-28): a long `tools/call` answers
+/// at once with a task the client polls with `tasks/get`, answers with `tasks/update` and stops
+/// with `tasks/cancel`.
+///
+/// With `mcp.Server.tasks` on, a call to a tool whose `execution.taskSupport` is `optional` or
+/// `required` runs as a task for a client that declares the extension: the server answers with a
+/// `CreateTaskResult` and the handler keeps running. Input the handler asks for while it runs
+/// (`mcp.ask`) is surfaced on `tasks/get` and waits for `tasks/update`. A tool named in
+/// `mcp.Server.deferred_task_tools` starts its task itself, with `mcp.start_task(ctx)`, so it can
+/// gather input through MRTR first.
+namespace mcp
+
+pub const mcp.TASKS_EXTENSION: str = "io.modelcontextprotocol/tasks"
+
+/// Whether the request's client declared the Tasks extension.
+pub fn mcp.client_has_tasks(ctx: mcp.Ctx) -> bool {
+    let caps = std.json.Value.parse(ctx.client_capabilities) ?? std.json.Value.Null
+    let ext = caps.get_view("extensions") ?? return false
+    ext.get_view(mcp.TASKS_EXTENSION).is_some()
+}
+
+/// The error for a client that must declare the extension.
+pub fn mcp.tasks_required() -> mcp.RpcError {
+    mcp.RpcError {
+        code: mcp.MISSING_REQUIRED_CLIENT_CAPABILITY,
+        message: "Missing required client capability: the ${mcp.TASKS_EXTENSION} extension",
+        data: "{\"requiredCapabilities\":{\"extensions\":{\"${mcp.TASKS_EXTENSION}\":{}}}}",
+    }
+}
+
+/// A task's fields as JSON object members (without braces).
+pub fn mcp.task_fields(t: mcp.TaskState) -> str {
+    let out = "\"taskId\":${std.json.encode(t.id)},\"status\":${std.json.encode(t.status)}"
+    if !t.status_message.is_empty() { out.push(",\"statusMessage\":${std.json.encode(t.status_message)}") }
+    out.push(",\"createdAt\":${std.json.encode(t.created_at)},\"lastUpdatedAt\":${std.json.encode(t.updated_at)},\"ttlMs\":${t.ttl_ms},\"pollIntervalMs\":${t.poll_ms}")
+    if t.status == "input_required" {
+        let items: Vec<str> = []
+        t.input_requests.for_each { k, v => items.push("${std.json.encode(k)}:${v}") }
+        out.push(",\"inputRequests\":{${std.text.join(items, ",")}}")
+    }
+    if t.status == "completed" && !t.result.is_empty() { out.push(",\"result\":${t.result}") }
+    if t.status == "failed" && !t.error.is_empty() { out.push(",\"error\":${t.error}") }
+    out
+}
+
+/// The tool `name`'s task support: `"forbidden"`, `"optional"` or `"required"`.
+pub fn mcp.task_support(name: str) -> str needs { mcp.Tools } {
+    for t in mcp.Tools.list() {
+        if t.name == name {
+            return match t.execution {
+                .Some(e) => e.task_support.clone(),
+                .None => "forbidden",
+            }
+        }
+    }
+    "forbidden"
+}
+
+/// Turns the call `ctx` answers into a task: stores it, answers the request with its
+/// `CreateTaskResult`, and returns the context the rest of the handler runs in. Fails `-32021`
+/// when the client didn't declare the extension.
+pub fn mcp.start_task(ctx: mcp.Ctx) -> mcp.Ctx needs { mcp.Sessions, std.sys.Clock } fails { mcp.RpcError } {
+    if !ctx.task_id.is_empty() { return ctx.clone() }
+    if ctx.task_ttl_ms == 0 || !ctx.modern || !mcp.client_has_tasks(ctx) { fail mcp.tasks_required() }
+    let now = mcp.now_text()
+    let id = mcp.Sessions.new_id()
+    let task = mcp.TaskState {
+        id: id.clone(),
+        created_at: now.clone(),
+        updated_at: now,
+        ttl_ms: ctx.task_ttl_ms,
+        poll_ms: ctx.task_poll_ms,
+        expires_ns: std.sys.Clock.now() + ctx.task_ttl_ms * 1_000_000,
+    }
+    mcp.Sessions.task_put(task)
+    let t = mcp.Sessions.task_get(id) ?? fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "the task wasn't stored" }
+    let created = "{\"resultType\":\"task\",${mcp.task_fields(t)},\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${ctx.server_info}}}"
+    mcp.Sessions.set_stream_task(ctx.stream, id)
+    let _ = mcp.Sessions.reply(ctx.stream, mcp.result_response(ctx.request_id, created))
+    mcp.Ctx { task_id: id, ..ctx.clone() }
+}
+
+/// Records how a task's handler ended: its result, its tool error (still `completed`, with
+/// `isError`), or a protocol error (`failed`).
+pub fn mcp.finish_task(id: str, outcome: Result<str, mcp.RpcError>) needs { mcp.Sessions } {
+    let changed = match outcome {
+        .Ok(result) => mcp.Sessions.task_finish(id, "completed", mcp.with_fields(result, "\"resultType\":\"complete\""), "", ""),
+        .Err(e) => {
+            let error = "{\"code\":${e.code},\"message\":${std.json.encode(e.message)}${if e.data.is_empty() { "" } else { ",\"data\":${e.data}" }}}"
+            mcp.Sessions.task_finish(id, "failed", "", error, e.message)
+        },
+    }
+    if changed { mcp.notify_change(.Task(id.clone())) }
+}
+
+/// Waits, as task `ctx.task_id`, for the client to answer `requests` with `tasks/update`.
+/// Answers already given are returned at once. Fails when the task is cancelled or expires.
+pub fn mcp.task_inputs(ctx: mcp.Ctx, requests: Vec<(str, mcp.InputRequest)>) -> Map<str, std.json.Value> needs { mcp.Sessions, std.sys.Clock } fails { mcp.RpcError } {
+    let wanted: Map<str, str> = Map.new()
+    for (key, r) in requests {
+        wanted.insert(key.clone(), "{\"method\":${std.json.encode(r.method())},\"params\":${r.params()}}")
+    }
+    mcp.Sessions.task_await(ctx.task_id, wanted)
+    mcp.notify_change(.Task(ctx.task_id.clone()))
+    loop {
+        let t = mcp.Sessions.task_get(ctx.task_id) ?? fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "the task expired" }
+        if t.status == "cancelled" { fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "the task was cancelled" } }
+        let answers: Map<str, std.json.Value> = Map.new()
+        for (key, _) in requests {
+            if t.responses.get_view(key) is .Some(text) {
+                answers.insert(key.clone(), std.json.Value.parse(text) ?? std.json.Value.Null)
+            }
+        }
+        if answers.len() == requests.len() { return answers }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// Answers `tasks/get`, `tasks/update` and `tasks/cancel`.
+pub fn mcp.task_method(ctx: mcp.Ctx, method: str, params: std.json.Value) -> str needs { mcp.Sessions } fails { mcp.RpcError } {
+    if !mcp.client_has_tasks(ctx) { fail mcp.tasks_required() }
+    let id = (params.get_view("taskId") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("taskId is required")
+    let t = mcp.Sessions.task_get(id) ?? fail mcp.RpcError.invalid_params("unknown task ${id}")
+    match method {
+        "tasks/get" => "{${mcp.task_fields(t)}}",
+        "tasks/update" => {
+            let responses = params.get_view("inputResponses") ?? fail mcp.RpcError.invalid_params("inputResponses is required")
+            let std.json.Value.Object { keys, values } = responses else { fail mcp.RpcError.invalid_params("inputResponses must be an object") }
+            let answers: Map<str, str> = Map.new()
+            for i in 0..keys.len() { answers.insert(keys.get(i).clone(), values.get(i).encode()) }
+            mcp.Sessions.task_update(id, answers)
+            mcp.notify_change(.Task(id.clone()))
+            "{}"
+        },
+        "tasks/cancel" => {
+            mcp.Sessions.task_cancel(id)
+            mcp.notify_change(.Task(id.clone()))
+            "{}"
+        },
+        _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "Method not found: ${method}" },
+    }
+}

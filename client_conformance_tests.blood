@@ -37,6 +37,7 @@ priv fn npx_available() -> bool needs { std.sys.Process } {
     r is .Ok(out) && out.status is .Code { code: 0 }
 }
 
+@timeout(ms: 900000)
 test "client conformance: the kit's client scenarios pass on both revisions" {
     provide { std.sys.Host } {
         let client = std.sys.Env.var("MCP_CONFORMANCE_CLIENT") ?? ""

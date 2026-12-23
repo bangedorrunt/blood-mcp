@@ -69,6 +69,13 @@ pub struct mcp.Ctx {
     pub input_responses: str = ""
     /// The `requestState` the server issued in the previous round, verified, or `""`.
     pub request_state: str = ""
+    /// The task this call runs as (Tasks extension), or `""`.
+    pub task_id: str = ""
+    /// The server's task settings, for `mcp.start_task`: `0` when tasks are off.
+    pub task_ttl_ms: u64 = 0
+    pub task_poll_ms: u64 = 500
+    /// The server's identity, for results a handler sends itself.
+    pub server_info: str = "{}"
 }
 
 pub shareable service mcp.Tools {

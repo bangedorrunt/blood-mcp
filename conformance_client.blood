@@ -91,18 +91,18 @@ priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.
             for t in tools { let _ = c.call_tool(t.name, std.json.Value.Null)? }
         },
         "http-standard-headers" => {
-            if tools.get_cloned(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
+            if tools.get_view(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
             let resources = c.list_resources() ?? []
-            if resources.get_cloned(0) is .Some(r) {
+            if resources.get_view(0) is .Some(r) {
                 let _ = c.read_resource((r.get_view("uri") ?? std.json.Value.Null).as_str() ?? "")?
             }
             let prompts = c.list_prompts() ?? []
-            if prompts.get_cloned(0) is .Some(p) {
+            if prompts.get_view(0) is .Some(p) {
                 let _ = c.get_prompt((p.get_view("name") ?? std.json.Value.Null).as_str() ?? "", Map.new())?
             }
         },
         _ => {
-            if tools.get_cloned(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
+            if tools.get_view(0) is .Some(t) { let _ = c.call_tool(t.name, std.json.Value.Null)? }
         },
     }
 }
