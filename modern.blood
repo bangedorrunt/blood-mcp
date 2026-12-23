@@ -187,11 +187,33 @@ priv fn mcp.modern_result(server: mcp.Server, stream: u64, msg: mcp.Incoming, me
         mcp.finish_task(task, .Ok(result))
         return ""
     }
-    let extra = "\"resultType\":\"complete\",\"_meta\":{\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}}"
+    let extra = "\"resultType\":\"complete\""
     if mcp.cacheable(method) {
         extra.push(",\"ttlMs\":${server.ttl_ms},\"cacheScope\":${std.json.encode(server.cache_scope)}")
     }
-    mcp.with_fields(result, extra)
+    mcp.with_meta(mcp.with_fields(result, extra), "\"io.modelcontextprotocol/serverInfo\":${std.json.encode(server.info)}")
+}
+
+/// `object` (JSON object text) with `members` (JSON members text) added to its `_meta`, which
+/// is created when it has none.
+pub fn mcp.with_meta(object: str, members: str) -> str {
+    if !object.contains("\"_meta\"") { return mcp.with_fields(object, "\"_meta\":{${members}}") }
+    let v = std.json.Value.parse(object) ?? return mcp.with_fields(object, "\"_meta\":{${members}}")
+    let std.json.Value.Object { keys, values } = v else { return object.clone() }
+    let parts: Vec<str> = []
+    let merged = false
+    for i in 0..keys.len() {
+        let k = keys.get(i)
+        let value = values.get(i)
+        if k == "_meta" && value.is_object() {
+            merged = true
+            parts.push("\"_meta\":${mcp.with_fields(value.encode(), members)}")
+        } else {
+            parts.push("${std.json.encode(k)}:${value.encode()}")
+        }
+    }
+    if !merged { parts.push("\"_meta\":{${members}}") }
+    "{${std.text.join(parts, ",")}}"
 }
 
 /// `object` (JSON object text) with `fields` (JSON members text) added at the end.

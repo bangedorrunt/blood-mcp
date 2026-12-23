@@ -1,0 +1,85 @@
+/// MCP Apps: tool and resource metadata, and what a host reads from them.
+namespace mcp.apps_tests
+
+const VIEW: str = "ui://weather/view.html"
+
+pub layer mcp.apps_tests.Tools: mcp.Tools needs { mcp.Sessions } {
+    fn list() -> Vec<mcp.Tool> {
+        // Both are valid, so neither falls back.
+        let weather = mcp.app_tool(mcp.Tool { name: "weather", description: .Some("Shows the forecast") }, .View { resource_uri: VIEW, entrypoint: true }) ?? mcp.Tool { name: "weather" }
+        let token = mcp.app_tool(mcp.Tool { name: "token", description: .Some("A sign-in token for the view") }, .AppOnly) ?? mcp.Tool { name: "token" }
+        [weather, token]
+    }
+    fn call(ctx: mcp.Ctx, name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        match name {
+            "weather" => mcp.CallToolResult {
+                content: [mcp.text(if mcp.client_renders_apps(ctx) { "Forecast shown in the view" } else { "Oslo: 20 C, sunny" })],
+                structured: "{\"city\":\"Oslo\",\"high\":20}",
+            },
+            "token" => mcp.CallToolResult.text("t0k3n"),
+            _ => fail mcp.RpcError.not_found("tool ${name}"),
+        }
+    }
+}
+
+priv fn view_meta() -> mcp.AppResourceMeta {
+    mcp.AppResourceMeta {
+        csp: .Some(mcp.AppCsp { connect_domains: ["https://api.example.com"] }),
+        permissions: [.ClipboardWrite],
+        prefers_border: .Some(true),
+        display_modes: [.Inline, .Fullscreen],
+        preferred_display_mode: .Some(.Inline),
+    }
+}
+
+pub layer mcp.apps_tests.Views: mcp.Resources {
+    fn list() -> Vec<mcp.Resource> {
+        [mcp.app_resource(VIEW, "Weather view", view_meta()) ?? mcp.Resource { uri: VIEW, name: "Weather view" }]
+    }
+    fn templates() -> Vec<mcp.ResourceTemplate> { [] }
+    fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
+        if uri != VIEW { fail mcp.RpcError.resource_not_found(uri) }
+        [mcp.app_contents(VIEW, "<!doctype html><title>Weather</title>", view_meta())]
+    }
+}
+
+pub fn mcp.apps_tests.server() -> mcp.Server {
+    mcp.Server { info: mcp.Implementation { name: "weather-app", version: "1.0.0" }, apps: true }
+}
+
+test "apps: a view tool and an app-only tool carry _meta.ui" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.apps_tests.Tools, mcp.apps_tests.Views, mcp.Prompts.None, mcp.Completions.None } {
+        let tools = mcp.Tools.list()
+        assert tools[0].meta == "{\"ui\":{\"resourceUri\":\"ui://weather/view.html\",\"visibility\":[\"model\",\"app\"],\"entrypoints\":[{\"type\":\"global\"}]},\"ui/resourceUri\":\"ui://weather/view.html\"}"
+        assert tools[1].meta == "{\"ui\":{\"visibility\":[\"app\"]}}"
+        assert mcp.tool_view(tools[0]) == .Some(VIEW)
+        assert mcp.tool_view(tools[1]).is_none()
+        let caps = std.json.Value.parse(mcp.capabilities(server()))?
+        assert caps.get("extensions")?.get_view("io.modelcontextprotocol/ui").is_some()
+    }
+}
+
+test "apps: the view resource lists and reads with its mime type and _meta.ui" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.apps_tests.Tools, mcp.apps_tests.Views, mcp.Prompts.None, mcp.Completions.None } {
+        let read = mcp.handle(server(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://weather/view.html\"}}")?)
+        assert read.contains("\"mimeType\":\"text/html;profile=mcp-app\"")
+        assert read.contains("\"_meta\":{\"ui\":{\"csp\":{\"connectDomains\":[\"https://api.example.com\"]},\"permissions\":{\"clipboardWrite\":{}},\"prefersBorder\":true,\"availableDisplayModes\":[\"inline\",\"fullscreen\"],\"preferredDisplayMode\":\"inline\"}}")
+    }
+}
+
+test "apps: bad metadata is refused" {
+    assert (try mcp.app_tool(mcp.Tool { name: "t" }, .View { resource_uri: "https://x/view.html" })).is_err()
+    assert (try mcp.app_tool(mcp.Tool { name: "t" }, .View { resource_uri: VIEW, visibility: [.App], entrypoint: true })).is_err()
+    assert (try mcp.app_resource("ui://", "v", mcp.AppResourceMeta {})).is_err()
+}
+
+test "apps: a tool answers per what the client renders, on both revisions" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.apps_tests.Tools, mcp.apps_tests.Views, mcp.Prompts.None, mcp.Completions.None } {
+        let renders = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\",\"io.modelcontextprotocol/clientCapabilities\":{\"extensions\":{${mcp.apps_client_extension()}}}}"
+        let msg = mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"weather\",${renders}}}")?
+        let modern = mcp.handle_modern(server(), 0, msg, mcp.request_meta(msg)?)
+        assert modern.body.contains("Forecast shown in the view")
+        let plain = mcp.handle(server(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"weather\"}}")?)
+        assert plain.contains("Oslo: 20 C, sunny")
+    }
+}

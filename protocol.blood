@@ -57,6 +57,8 @@ pub struct mcp.Tool {
     @std.Json(rename: "outputSchema", raw: true, omit_empty: true) pub output_schema: str = ""
     @std.Json(omit_empty: true) pub annotations: Option<mcp.ToolAnnotations> = .None
     @std.Json(omit_empty: true) pub execution: Option<mcp.ToolExecution> = .None
+    /// `_meta` as JSON object text, or `""` for none.
+    @std.Json(rename: "_meta", raw: true, omit_empty: true) pub meta: str = ""
 }
 
 /// The contents of a resource: `text`, or `blob` (base64) for binary data.
@@ -66,6 +68,8 @@ pub struct mcp.ResourceContents {
     @std.Json(rename: "mimeType", omit_empty: true) pub mime_type: Option<str> = .None
     @std.Json(omit_empty: true) pub text: Option<str> = .None
     @std.Json(omit_empty: true) pub blob: Option<str> = .None
+    /// `_meta` as JSON object text, or `""` for none.
+    @std.Json(rename: "_meta", raw: true, omit_empty: true) pub meta: str = ""
 }
 
 /// One piece of a tool result or prompt message.
@@ -97,6 +101,8 @@ pub struct mcp.CallToolResult {
     pub content: Vec<mcp.Content> = []
     @std.Json(rename: "structuredContent", raw: true, omit_empty: true) pub structured: str = ""
     @std.Json(rename: "isError", omit_empty: true) pub is_error: Option<bool> = .None
+    /// `_meta` as JSON object text, or `""` for none.
+    @std.Json(rename: "_meta", raw: true, omit_empty: true) pub meta: str = ""
 }
 
 /// A tool result holding one text item.
@@ -121,6 +127,8 @@ pub struct mcp.Resource {
     @std.Json(omit_empty: true) pub description: Option<str> = .None
     @std.Json(rename: "mimeType", omit_empty: true) pub mime_type: Option<str> = .None
     @std.Json(omit_empty: true) pub size: Option<u64> = .None
+    /// `_meta` as JSON object text, or `""` for none.
+    @std.Json(rename: "_meta", raw: true, omit_empty: true) pub meta: str = ""
 }
 
 /// A family of resources named by an RFC 6570 URI template.

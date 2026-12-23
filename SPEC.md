@@ -33,7 +33,7 @@ layers. Feature and validation parity with zio-http-mcp is the reference.
 - Streamable HTTP (sessions, SSE, resumption, Host and Origin checks, SEP-2243 headers) and
   stdio.
 - 2026-07-28: `server/discover`, stateless requests, caching hints, `subscriptions/listen`.
-- Extensions: Tasks and Skills, server and client.
+- Extensions: Tasks and Skills, server and client; MCP Apps metadata.
 - A client over Streamable HTTP that negotiates either revision.
 
-Later: authorization, the Events extension, MCP Apps, server pagination.
+Later: authorization, the Events extension, server pagination.

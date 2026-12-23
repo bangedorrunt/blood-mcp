@@ -4,7 +4,7 @@ A [Model Context Protocol](https://modelcontextprotocol.io) server and client li
 [Blood](https://github.com/anomalyco/blood). It implements the
 [2025-11-25](https://modelcontextprotocol.io/specification/2025-11-25) and
 [2026-07-28](https://modelcontextprotocol.io/specification/2026-07-28) revisions, over stdio
-and Streamable HTTP, and the Tasks and Skills extensions.
+and Streamable HTTP, and the Tasks, Skills and MCP Apps extensions.
 
 > Blood is pre-alpha, and so is this library.
 
@@ -24,7 +24,9 @@ The official SDKs interoperate both ways, their clients against this server and 
 against their servers: the Python SDK (`mcp` 1.30.0) on 2025-11-25, and the TypeScript SDK v2
 (`@modelcontextprotocol/client` and `/server` 2.6.0) on both revisions, multi-round input
 and Skills included: its skills client verifies every file this server publishes, and this
-client loads and verifies its skill catalog. All of this runs
+client loads and verifies its skill catalog. An MCP Apps host built on it
+(`@modelcontextprotocol/ext-apps` 2.2.0) reads this server's views and checks their metadata
+with the extension's own schemas. All of this runs
 inside `blood test`; see [Testing](#testing).
 
 ## A server
@@ -324,6 +326,32 @@ The server then declares the extension with `directoryRead: true`, lists every s
 answers `skills/list`, `skills/get` and `resources/directory/read`. Entries carry each file's
 SHA-256 digest and size. This works on both revisions.
 
+## MCP Apps
+
+MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865) lets a host render a tool's results in an
+HTML view the server serves as a `ui://` resource. Set `mcp.Server.apps: true` to declare the
+extension, name the view in the tool's `_meta.ui`, and serve the view from `mcp.Resources`:
+
+```blood
+let tool = mcp.app_tool(mcp.Tool { name: "weather", description: .Some("Shows the forecast") }, .View { resource_uri: "ui://weather/view.html" })?
+let listed = mcp.app_resource("ui://weather/view.html", "Weather view", mcp.AppResourceMeta { prefers_border: .Some(true) })?
+let read = mcp.app_contents("ui://weather/view.html", "<!doctype html><title>Weather</title>", mcp.AppResourceMeta { prefers_border: .Some(true) })
+```
+
+- `.View { resource_uri, visibility, entrypoint }` names the view. `visibility` defaults to
+  the model and views both; `entrypoint: true` lets the user open the view from the host's
+  list of apps. `.AppOnly` marks a tool only views call.
+- `mcp.AppResourceMeta` holds the view's `csp`, `permissions`, `domain`, `prefers_border`
+  and display modes. Put it on both the listed resource and the read contents; hosts read
+  the contents first.
+- A host that doesn't render views still calls the tool, so its result needs text.
+  `mcp.client_renders_apps(ctx)` says whether this client renders them.
+- On the client, `mcp.tool_view(tool)` answers the view a listed tool names, and
+  `mcp.apps_client_extension()` is the capability to declare under `extensions`.
+
+Tools, resources, contents and tool results all carry `_meta` as JSON text in their `meta`
+field.
+
 ## A client
 
 `mcp.Client.connect` negotiates 2026-07-28 with `server/discover`, and falls back to
@@ -418,7 +446,7 @@ write to standard output; log to standard error.
 ## Not yet
 
 - Authorization, on either side. The kit's `auth/*` client scenarios aren't run.
-- The Events extension and MCP Apps.
+- The Events extension.
 - Pagination on the server: lists, `skills/list` and directory reads return one page.
 - Skills whose content is generated (`"resources": "dynamic"`) on the server. The client
   accepts them, with nothing to verify.
@@ -444,7 +472,8 @@ blood check && blood lint
 | `readme_tests.blood` | The examples in this README |
 | `conformance_tests.blood` | The conformance kit in Docker: 2025-11-25, `server-sse-polling`, 2026-07-28, Tasks, Skills |
 | `client_conformance_tests.blood` | The kit's client scenarios, run with `npx` on the host |
-| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions, Skills included |
+| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions, Skills and MCP Apps included |
+| `apps_tests.blood` | MCP Apps metadata on tools, resources and contents |
 | `python_sdk_tests.blood` | The Python SDK in Docker: its client against the fixtures and a derived service (the SDK checks structured content against the output schema), and this client against its server, elicitation and sampling included |
 
 The Docker-backed tests use
@@ -452,7 +481,7 @@ The Docker-backed tests use
 the Python client on the host network, so these clients reach the server at a real `localhost`
 URL. The first run builds the images `blood-mcp-conformance:0.1.16`,
 `blood-mcp-conformance:0.2.0-alpha.12`, `blood-mcp-python-sdk:1.30.0` and
-`blood-mcp-ts-sdk:2.6.0`. Without a Docker
+`blood-mcp-ts-sdk:2.6.0-apps2.2.0`. Without a Docker
 daemon, these tests return early and pass.
 
 The client scenarios need the client binary. Build it and name it in `MCP_CONFORMANCE_CLIENT`;

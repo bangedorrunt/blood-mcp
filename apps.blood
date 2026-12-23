@@ -1,0 +1,184 @@
+/// MCP Apps (`io.modelcontextprotocol/ui`, SEP-1865): tools whose results a host renders in an
+/// HTML view the server serves as a `ui://` resource.
+///
+/// A view is a resource with `mimeType` `text/html;profile=mcp-app` (`mcp.app_resource`, read
+/// back with `mcp.app_contents`). A tool names its view in `_meta.ui` (`mcp.app_tool`). Set
+/// `mcp.Server.apps` to declare the extension. Every tool still answers with text for hosts
+/// that don't render views; `mcp.client_renders_apps(ctx)` says whether this one does.
+namespace mcp
+
+pub const mcp.APPS_EXTENSION: str = "io.modelcontextprotocol/ui"
+/// The `mimeType` of an MCP Apps view.
+pub const mcp.APP_MIME_TYPE: str = "text/html;profile=mcp-app"
+
+/// Who may call a tool: the model, views of this server, or both (the default).
+@derive(Copy, Eq, std.Show)
+pub enum mcp.AppVisibility {
+    Model
+    App
+}
+
+priv fn mcp.AppVisibility.wire(v: mcp.AppVisibility) -> str {
+    match v {
+        .Model => "model",
+        .App => "app",
+    }
+}
+
+/// What a tool's `_meta.ui` says.
+pub enum mcp.AppToolMeta {
+    /// The view at `resource_uri` renders the tool's results. With `entrypoint`, the user can
+    /// also open the view from the host's own list of apps; the host then calls the tool with
+    /// `{}`, so it must accept that, and `visibility` must include `Model`.
+    View { resource_uri: str, visibility: Vec<mcp.AppVisibility> = [.Model, .App], entrypoint: bool = false }
+    /// Only views call the tool (`visibility: ["app"]`), and the model doesn't see it.
+    AppOnly
+}
+
+/// A view's sandbox: which origins it may reach.
+pub struct mcp.AppCsp {
+    /// Origins for fetch, XHR and WebSocket (`connect-src`).
+    pub connect_domains: Vec<str> = []
+    /// Origins for images, scripts, styles, fonts and media.
+    pub resource_domains: Vec<str> = []
+    /// Origins for nested iframes (`frame-src`).
+    pub frame_domains: Vec<str> = []
+    /// Allowed base URIs (`base-uri`).
+    pub base_uri_domains: Vec<str> = []
+}
+
+/// A browser permission a view asks for.
+@derive(Copy, Eq, std.Show)
+pub enum mcp.AppPermission {
+    Camera
+    Microphone
+    Geolocation
+    ClipboardWrite
+}
+
+priv fn mcp.AppPermission.wire(p: mcp.AppPermission) -> str {
+    match p {
+        .Camera => "camera",
+        .Microphone => "microphone",
+        .Geolocation => "geolocation",
+        .ClipboardWrite => "clipboardWrite",
+    }
+}
+
+/// How a view can be shown.
+@derive(Copy, Eq, std.Show)
+pub enum mcp.AppDisplayMode {
+    Inline
+    Fullscreen
+    Pip
+}
+
+priv fn mcp.AppDisplayMode.wire(m: mcp.AppDisplayMode) -> str {
+    match m {
+        .Inline => "inline",
+        .Fullscreen => "fullscreen",
+        .Pip => "pip",
+    }
+}
+
+/// A view resource's `_meta.ui`.
+pub struct mcp.AppResourceMeta {
+    pub csp: Option<mcp.AppCsp> = .None
+    pub permissions: Vec<mcp.AppPermission> = []
+    /// A dedicated sandbox origin, in the format the host defines.
+    pub domain: str = ""
+    /// Whether the view wants the host to draw a border and background.
+    pub prefers_border: Option<bool> = .None
+    /// The display modes the view supports, and the one it would like first.
+    pub display_modes: Vec<mcp.AppDisplayMode> = []
+    pub preferred_display_mode: Option<mcp.AppDisplayMode> = .None
+}
+
+/// Checks a view URI: `ui://` followed by a non-empty location.
+pub fn mcp.check_ui_uri(uri: str) fails { mcp.RpcError } {
+    if !uri.starts_with("ui://") || uri.len() == 5 || uri.contains("#") {
+        fail mcp.RpcError.invalid_params("${uri} is not a ui:// URI")
+    }
+}
+
+/// `tool` with `meta` in its `_meta.ui`. A view's URI also goes in `_meta["ui/resourceUri"]`,
+/// the older key some hosts still read.
+pub fn mcp.app_tool(tool: mcp.Tool, meta: mcp.AppToolMeta) -> mcp.Tool fails { mcp.RpcError } {
+    let fields = match meta {
+        .View { resource_uri, visibility, entrypoint } => {
+            mcp.check_ui_uri(resource_uri)?
+            if entrypoint && !visibility.contains(.Model) { fail mcp.RpcError.invalid_params("an entry point needs model visibility") }
+            let vis = visibility.map { v => std.json.encode(v.wire()) }
+            let ui = "\"resourceUri\":${std.json.encode(resource_uri)},\"visibility\":[${std.text.join(vis, ",")}]"
+            if entrypoint { ui.push(",\"entrypoints\":[{\"type\":\"global\"}]") }
+            "\"ui\":{${ui}},\"ui/resourceUri\":${std.json.encode(resource_uri)}"
+        },
+        .AppOnly => "\"ui\":{\"visibility\":[\"app\"]}",
+    }
+    let meta_json = if tool.meta.is_empty() { "{${fields}}" } else { mcp.with_fields(tool.meta, fields) }
+    mcp.Tool { meta: meta_json, ..tool.clone() }
+}
+
+/// The view resource at `uri`, as `resources/list` describes it.
+pub fn mcp.app_resource(uri: str, name: str, meta: mcp.AppResourceMeta) -> mcp.Resource fails { mcp.RpcError } {
+    mcp.check_ui_uri(uri)?
+    mcp.Resource { uri: uri.clone(), name: name.clone(), mime_type: .Some(mcp.APP_MIME_TYPE), meta: mcp.app_resource_meta(meta) }
+}
+
+/// The contents of the view at `uri`: its HTML. Hosts read `_meta.ui` from here first.
+pub fn mcp.app_contents(uri: str, html: str, meta: mcp.AppResourceMeta) -> mcp.ResourceContents {
+    mcp.ResourceContents { uri: uri.clone(), mime_type: .Some(mcp.APP_MIME_TYPE), text: .Some(html.clone()), meta: mcp.app_resource_meta(meta) }
+}
+
+priv fn mcp.app_resource_meta(meta: mcp.AppResourceMeta) -> str {
+    let ui: Vec<str> = []
+    if meta.csp is .Some(csp) {
+        let parts: Vec<str> = []
+        if !csp.connect_domains.is_empty() { parts.push("\"connectDomains\":${std.json.encode(csp.connect_domains)}") }
+        if !csp.resource_domains.is_empty() { parts.push("\"resourceDomains\":${std.json.encode(csp.resource_domains)}") }
+        if !csp.frame_domains.is_empty() { parts.push("\"frameDomains\":${std.json.encode(csp.frame_domains)}") }
+        if !csp.base_uri_domains.is_empty() { parts.push("\"baseUriDomains\":${std.json.encode(csp.base_uri_domains)}") }
+        ui.push("\"csp\":{${std.text.join(parts, ",")}}")
+    }
+    if !meta.permissions.is_empty() {
+        let perms = meta.permissions.map { p => "\"${p.wire()}\":{}" }
+        ui.push("\"permissions\":{${std.text.join(perms, ",")}}")
+    }
+    if !meta.domain.is_empty() { ui.push("\"domain\":${std.json.encode(meta.domain)}") }
+    if meta.prefers_border is .Some(b) { ui.push("\"prefersBorder\":${if b { "true" } else { "false" }}") }
+    if !meta.display_modes.is_empty() {
+        let modes = meta.display_modes.map { m => std.json.encode(m.wire()) }
+        ui.push("\"availableDisplayModes\":[${std.text.join(modes, ",")}]")
+    }
+    if meta.preferred_display_mode is .Some(m) { ui.push("\"preferredDisplayMode\":${std.json.encode(m.wire())}") }
+    if ui.is_empty() { return "" }
+    "{\"ui\":{${std.text.join(ui, ",")}}}"
+}
+
+/// Whether the request's client renders MCP Apps views: it declared the extension with
+/// `text/html;profile=mcp-app` among its `mimeTypes`.
+pub fn mcp.client_renders_apps(ctx: mcp.Ctx) -> bool needs { mcp.Sessions } {
+    let caps = if ctx.modern { ctx.client_capabilities.clone() } else { mcp.Sessions.client_capabilities(ctx.session) }
+    let v = std.json.Value.parse(caps) ?? return false
+    let ext = (v.get_view("extensions") ?? return false).get_view(mcp.APPS_EXTENSION) ?? return false
+    let types = ext.get_view("mimeTypes") ?? return false
+    for i in 0..types.len() {
+        if types.at_view(i) is .Some(t) && t.as_str() == .Some(mcp.APP_MIME_TYPE) { return true }
+    }
+    false
+}
+
+/// The client capability that declares this client renders MCP Apps views, for
+/// `ClientConfig.capabilities` (as a member of `extensions`).
+pub fn mcp.apps_client_extension() -> str { "\"${mcp.APPS_EXTENSION}\":{\"mimeTypes\":[\"${mcp.APP_MIME_TYPE}\"]}" }
+
+/// The view URI a listed tool names in `_meta.ui.resourceUri` (or the older
+/// `_meta["ui/resourceUri"]`), or `None`.
+pub fn mcp.tool_view(tool: mcp.Tool) -> Option<str> {
+    if tool.meta.is_empty() { return .None }
+    let meta = std.json.Value.parse(tool.meta) ?? return .None
+    if meta.get_view("ui") is .Some(ui) {
+        if (ui.get_view("resourceUri") ?? std.json.Value.Null).as_str() is .Some(uri) { return .Some(uri) }
+    }
+    (meta.get_view("ui/resourceUri") ?? std.json.Value.Null).as_str()
+}

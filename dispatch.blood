@@ -23,6 +23,8 @@ pub struct mcp.Server {
     pub deferred_task_tools: Vec<str> = []
     /// Skills it serves through the Skills extension (`io.modelcontextprotocol/skills`).
     pub skills: Vec<mcp.Skill> = []
+    /// Whether the server offers MCP Apps views (`io.modelcontextprotocol/ui`).
+    pub apps: bool = false
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -132,6 +134,7 @@ pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resour
     let extensions: Vec<str> = []
     if server.tasks { extensions.push("\"${mcp.TASKS_EXTENSION}\":{}") }
     if !server.skills.is_empty() { extensions.push("\"${mcp.SKILLS_EXTENSION}\":{\"directoryRead\":true}") }
+    if server.apps { extensions.push("\"${mcp.APPS_EXTENSION}\":{}") }
     if !extensions.is_empty() { parts.push("\"extensions\":{${std.text.join(extensions, ",")}}") }
     "{${std.text.join(parts, ",")}}"
 }

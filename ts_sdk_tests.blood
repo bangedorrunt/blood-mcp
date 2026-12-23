@@ -5,13 +5,15 @@
 namespace mcp.conformance
 
 const TS_SDK_VERSION: str = "2.6.0"
+/// `@modelcontextprotocol/ext-apps`, whose host helpers and schemas check the MCP Apps metadata.
+const EXT_APPS_VERSION: str = "2.2.0"
 
-priv fn ts_image() -> str { "blood-mcp-ts-sdk:${TS_SDK_VERSION}" }
+priv fn ts_image() -> str { "blood-mcp-ts-sdk:${TS_SDK_VERSION}-apps${EXT_APPS_VERSION}" }
 
 /// The image holds only the SDK; the scripts go in on the command line.
 priv fn ensure_ts_image() needs { testcontainers.Engine } fails { testcontainers.Error } {
     if testcontainers.image_exists(ts_image())? { return }
-    let dockerfile = "FROM node:22-slim\nWORKDIR /app\nRUN echo '{\"name\":\"interop\",\"private\":true,\"type\":\"module\"}' > package.json && npm install --no-audit --no-fund @modelcontextprotocol/client@${TS_SDK_VERSION} @modelcontextprotocol/server@${TS_SDK_VERSION} zod@4\n"
+    let dockerfile = "FROM node:22-slim\nWORKDIR /app\nRUN echo '{\"name\":\"interop\",\"private\":true,\"type\":\"module\"}' > package.json && npm install --no-audit --no-fund @modelcontextprotocol/client@${TS_SDK_VERSION} @modelcontextprotocol/server@${TS_SDK_VERSION} @modelcontextprotocol/ext-apps@${EXT_APPS_VERSION} zod@4\n"
     let _ = testcontainers.build(ts_image(), [testcontainers.File { path: "Dockerfile", text: dockerfile }])?
 }
 
@@ -233,6 +235,59 @@ test "interop: the TypeScript SDK's skills client verifies this server's skills 
         assert mcode == 0
         assert lcode == 0
         let expected = "supported true directoryRead true\nskills local-greeting,release-notes invalid 0\nread skill://local-greeting/SKILL.md 205 verified true\nread skill://local-greeting/references/tone.md 63 verified true\nread skill://blood-mcp/release-notes/SKILL.md 159 verified true\nread skill://blood-mcp/release-notes/scripts/collect.sh 70 verified true\nget MIT\ndir skill://local-greeting/SKILL.md text/markdown, skill://local-greeting/references inode/directory\n"
+        assert mlogs.stdout == expected
+        assert llogs.stdout == expected
+    }
+}
+
+const TS_APPS_HOST: str = """
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+import { McpUiToolMetaSchema, McpUiResourceMetaSchema, RESOURCE_MIME_TYPE } from '@modelcontextprotocol/ext-apps';
+import { getToolUiResourceUri, getToolEntrypoints, isToolVisibilityAppOnly, getViewDisplayModes, getPreferredDisplayMode } from '@modelcontextprotocol/ext-apps/app-bridge';
+const [url, mode] = process.argv.slice(1);
+const client = new Client({ name: 'ts-apps-host', version: '1.0.0' }, {
+  capabilities: { extensions: { 'io.modelcontextprotocol/ui': { mimeTypes: [RESOURCE_MIME_TYPE] } } },
+  versionNegotiation: { mode },
+});
+await client.connect(new StreamableHTTPClientTransport(new URL(url)));
+const out = [`extension $${'io.modelcontextprotocol/ui' in (client.getServerCapabilities().extensions ?? {})}`];
+for (const t of (await client.listTools()).tools) {
+  const ui = McpUiToolMetaSchema.parse(t._meta.ui);
+  out.push(`tool $${t.name} view $${getToolUiResourceUri(t) ?? '-'} entrypoints $${getToolEntrypoints(t).map(e => e.type).join('+') || '-'} appOnly $${isToolVisibilityAppOnly(t)} visibility $${ui.visibility.join('+')}`);
+}
+const listed = (await client.listResources()).resources[0];
+out.push(`listed $${listed.uri} $${listed.mimeType === RESOURCE_MIME_TYPE}`);
+const item = (await client.readResource({ uri: listed.uri })).contents[0];
+const meta = McpUiResourceMetaSchema.parse(item._meta.ui);
+out.push(`read $${item.mimeType === RESOURCE_MIME_TYPE} csp $${meta.csp.connectDomains.join(',')} border $${meta.prefersBorder} modes $${getViewDisplayModes(meta).join('+')} preferred $${getPreferredDisplayMode(meta, ['inline', 'fullscreen', 'pip'])}`);
+const r = await client.callTool({ name: 'weather', arguments: {} });
+out.push(`call $${r.content[0].text} $${JSON.stringify(r.structuredContent)}`);
+console.log(out.join(String.fromCharCode(10)));
+await client.close();
+"""
+
+@timeout(ms: 900000)
+test "interop: an MCP Apps host built on the TypeScript SDK reads this server's views" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.apps_tests.Tools, mcp.apps_tests.Views, mcp.Prompts.None, mcp.Completions.None } {
+        if !testcontainers.available() { return }
+        ensure_ts_image()?
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://localhost:${port}/mcp"
+        let runs = scope {
+            let server = fork { mcp.serve_http(mcp.apps_tests.server(), mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let modern = testcontainers.with_container(ts_spec(TS_APPS_HOST, [url.clone(), "auto"], .Started)) { c => (c.wait(120_000)?, c.logs()?) }?
+            let legacy = testcontainers.with_container(ts_spec(TS_APPS_HOST, [url.clone(), "legacy"], .Started)) { c => (c.wait(120_000)?, c.logs()?) }?
+            (modern, legacy)
+        }
+        let ((mcode, mlogs), (lcode, llogs)) = runs
+        if mcode != 0 { let _ = dbg(mlogs.stderr.clone()) }
+        if lcode != 0 { let _ = dbg(llogs.stderr.clone()) }
+        assert mcode == 0
+        assert lcode == 0
+        let expected = "extension true\ntool weather view ui://weather/view.html entrypoints global appOnly false visibility model+app\ntool token view - entrypoints - appOnly true visibility app\nlisted ui://weather/view.html true\nread true csp https://api.example.com border true modes inline+fullscreen preferred inline\ncall Forecast shown in the view {\"city\":\"Oslo\",\"high\":20}\n"
         assert mlogs.stdout == expected
         assert llogs.stdout == expected
     }

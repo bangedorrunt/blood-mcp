@@ -242,3 +242,13 @@ test "readme: the client talks to the greeter on either revision" {
         assert legacy == ("greet", "Hello, Blood!")
     }
 }
+
+test "readme: an MCP Apps tool names its view, and the view carries its metadata" {
+    let tool = mcp.app_tool(mcp.Tool { name: "weather", description: .Some("Shows the forecast") }, .View { resource_uri: "ui://weather/view.html" })?
+    let listed = mcp.app_resource("ui://weather/view.html", "Weather view", mcp.AppResourceMeta { prefers_border: .Some(true) })?
+    let read = mcp.app_contents("ui://weather/view.html", "<!doctype html><title>Weather</title>", mcp.AppResourceMeta { prefers_border: .Some(true) })
+    assert mcp.tool_view(tool) == .Some("ui://weather/view.html")
+    assert listed.mime_type == .Some("text/html;profile=mcp-app")
+    assert read.meta == "{\"ui\":{\"prefersBorder\":true}}"
+    assert std.json.encode(read) == "{\"uri\":\"ui://weather/view.html\",\"mimeType\":\"text/html;profile=mcp-app\",\"text\":\"<!doctype html><title>Weather</title>\",\"_meta\":{\"ui\":{\"prefersBorder\":true}}}"
+}
