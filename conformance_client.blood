@@ -59,7 +59,7 @@ priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.
         url,
         info: mcp.Implementation { name: "blood-mcp-conformance-client", version: "0.1.0" },
         preferred,
-        capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{}}",
+        capabilities: "{\"elicitation\":{},\"sampling\":{},\"roots\":{},\"extensions\":{\"${mcp.SKILLS_EXTENSION}\":{}}}",
     })?
     defer c.close()
     let tools = c.list_tools()?
@@ -99,6 +99,23 @@ priv fn mcp.conformance_client.run() needs { mcp.ClientIo, std.sys.Env, std.sys.
             let prompts = c.list_prompts() ?? []
             if prompts.get_view(0) is .Some(p) {
                 let _ = c.get_prompt((p.get_view("name") ?? std.json.Value.Null).as_str() ?? "", Map.new())?
+            }
+        },
+        // Listing must read no skill file.
+        "sep-2640-client-no-prefetch" => { let _ = c.list_skills()? },
+        "sep-2640-client-verify-digest" | "sep-2640-client-verify-size" | "sep-2640-client-verify-frontmatter" => {
+            for entry in c.list_skills()? {
+                // A skill whose SKILL.md fails verification isn't loaded, so none of its other
+                // files are read.
+                let loaded = try c.load_skill(entry)
+                match loaded {
+                    .Ok(_) => {
+                        for f in entry.files ?? [] {
+                            if f.uri != entry.uri { let _ = c.read_skill_file(entry, f.uri)? }
+                        }
+                    },
+                    .Err(e) => std.sys.Stdio.eprintln("not loading ${entry.uri}: ${std.text.show(e)}"),
+                }
             }
         },
         _ => {

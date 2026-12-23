@@ -16,6 +16,8 @@ pub enum mcp.ClientError {
     Rpc { code: i64, message: str, data: str }
     /// The server's answer didn't make sense.
     Protocol { detail: str }
+    /// A skill file didn't match the entry it was listed in; its content must not be used.
+    Verification { uri: str, detail: str }
 }
 
 /// Answers the input a server asks for.

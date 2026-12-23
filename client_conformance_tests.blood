@@ -19,14 +19,24 @@ priv fn modern_scenarios() -> Vec<str> {
     ]
 }
 
+/// The Skills extension's client scenarios (SEP-2640). The kit runs extension scenarios only
+/// with `--force`, and skips their one check when the client never lists skills, so each must
+/// show that check passing.
+priv fn skill_scenarios() -> Vec<str> {
+    ["sep-2640-client-no-prefetch", "sep-2640-client-verify-digest", "sep-2640-client-verify-size", "sep-2640-client-verify-frontmatter"]
+}
+
 /// Runs scenario `scenario` at `version`. Answers whether every check passed, and the output.
 priv fn grade(client: str, scenario: str, version: str) -> (bool, str) needs { std.sys.Process } fails { std.sys.IoError } {
+    let extension = skill_scenarios().contains(scenario)
     let cmd = std.sys.command("npx")
     cmd.args = ["-y", KIT, "client", "--command", client.clone(), "--scenario", scenario.clone(), "--spec-version", version.clone()]
+    if extension { cmd.args.push("--force") }
     cmd.timeout_ns = 180_000_000_000
     let out = std.sys.Process.run_status(cmd)?
     let text = "${out.stdout}${out.stderr}"
     let ok = out.status is .Code { code: 0 } && text.contains(" 0 failed, 0 warnings") && !text.contains("TIMED OUT")
+        && (!extension || text.contains("Passed: 1/1,"))
     (ok, text)
 }
 
@@ -55,6 +65,15 @@ test "client conformance: the kit's client scenarios pass on both revisions" {
             if !ok {
                 failed.push("2026-07-28 ${sc}")
                 let _ = dbg(text)
+            }
+        }
+        for version in ["2025-11-25", "2026-07-28"] {
+            for sc in skill_scenarios() {
+                let (ok, text) = grade(client, sc, version)?
+                if !ok {
+                    failed.push("${version} ${sc}")
+                    let _ = dbg(text)
+                }
             }
         }
         let failed = dbg(failed)

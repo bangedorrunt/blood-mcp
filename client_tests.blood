@@ -133,3 +133,67 @@ test "client: pinned to 2025-11-25 it initializes and answers requests on the st
         assert seen.error_code == -32602
     }
 }
+
+/// What a client learns of the fixture skills, as one line per step.
+priv fn skills_session(port: u16, preferred: str) -> Vec<str> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: "http://127.0.0.1:${port}/mcp", preferred: preferred.clone() })?
+    defer c.close()
+    let out: Vec<str> = []
+    out.push("directoryRead ${c.skills_directory_read() == .Some(true)}")
+    let skills = c.list_skills()?
+    out.push("skills ${std.text.join(skills.map { s => s.name() }, ",")}")
+    let entry = c.get_skill("skill://local-greeting/SKILL.md")?
+    let text = c.load_skill(entry)?
+    out.push("loaded ${text.contains("# Local greeting")}")
+    let tone = std.text.from_utf8(c.read_skill_file(entry, "skill://local-greeting/references/tone.md")?) ?? ""
+    out.push("tone ${tone.starts_with("# Tone")}")
+    let unlisted = try c.read_skill_file(entry, "skill://local-greeting/secret.md")
+    out.push("unlisted ${unlisted is .Err(mcp.ClientError.Verification { .. })}")
+    let children = c.read_directory("skill://local-greeting")?
+    out.push("children ${std.text.join(children.map { r => (r.get_view("uri") ?? std.json.Value.Null).as_str() ?? "" }, ",")}")
+    out
+}
+
+test "client: lists, loads and verifies the server's skills on both revisions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let r = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 8 }, listener) }
+            let r = provide { mcp.InputHandler.None, http.TlsNone, http.DnsLookup } {
+                try { (skills_session(port, mcp.MODERN_VERSION)?, skills_session(port, "2025-11-25")?) }
+            }
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        let .Ok((modern, legacy)) = r else { return assert false }
+        let expected: Vec<str> = [
+            "directoryRead true",
+            "skills local-greeting,release-notes",
+            "loaded true",
+            "tone true",
+            "unlisted true",
+            "children skill://local-greeting/SKILL.md,skill://local-greeting/references",
+        ]
+        assert modern == expected
+        assert legacy == expected
+    }
+}
+
+test "client: a skill entry that breaks the rules is refused" {
+    let ok = "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":[{\"uri\":\"skill://a/SKILL.md\",\"digest\":\"sha256:${"0".repeat(64)}\",\"size\":1}]}"
+    assert (try mcp.skill_entry_of(std.json.Value.parse(ok)?)).is_ok()
+    let dynamic = "{\"uri\":\"skill://a/SKILL.md\",\"frontmatter\":{\"name\":\"a\",\"description\":\"d\"},\"resources\":\"dynamic\"}"
+    assert mcp.skill_entry_of(std.json.Value.parse(dynamic)?)?.files.is_none()
+    for bad in [
+        ok.replace("\"name\":\"a\"", "\"name\":\"b\""),
+        ok.replace(",\"resources\":[", ",\"other\":["),
+        ok.replace("sha256:0", "sha256:G"),
+        ok.replace("\"skill://a/SKILL.md\",\"digest\"", "\"skill://b/x.md\",\"digest\""),
+        ok.replace(",\"size\":1", ""),
+        dynamic.replace("\"dynamic\"", "\"static\""),
+    ] {
+        assert (try mcp.skill_entry_of(std.json.Value.parse(bad)?)).is_err()
+    }
+}
