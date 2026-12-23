@@ -137,7 +137,8 @@ priv layer GreeterTools: mcp.Tools {
 ```
 
 `@derive(mcp.JsonSchema)` writes `GreetArgs.json_schema()` from the struct, the same way the
-tool deriver builds schemas, so the schema the client sees and the struct
+tool deriver builds schemas, with the struct's doc comment as the schema's `description`. The
+schema the client sees and the struct
 `mcp.decode_args<GreetArgs>` decodes can't drift apart. `mcp.decode_args<T>` fails with
 `INVALID_PARAMS` when the arguments don't decode as `T`.
 

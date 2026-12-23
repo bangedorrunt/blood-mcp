@@ -162,7 +162,7 @@ priv struct LookupArgs {
 }
 
 test "derive: JsonSchema writes a struct's schema" {
-    assert LookupArgs.json_schema() == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"The city.\"},\"days\":{\"type\":[\"integer\",\"null\"],\"minimum\":0},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"city\"]}"
+    assert LookupArgs.json_schema() == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\",\"description\":\"The city.\"},\"days\":{\"type\":[\"integer\",\"null\"],\"minimum\":0},\"tags\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}}},\"required\":[\"city\"],\"description\":\"A place to look something up.\"}"
 }
 
 @derive(std.Json, Copy, Eq, std.Show)
