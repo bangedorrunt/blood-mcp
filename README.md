@@ -18,6 +18,79 @@ A server is a set of layers: one each for `mcp.Tools`, `mcp.Resources`, `mcp.Pro
 `mcp.Completions`, plus `mcp.Sessions.Memory` for session state. A feature you don't offer
 gets its `.None` layer. The server advertises a capability when its list isn't empty.
 
+The easiest way to get the `mcp.Tools` layer is to derive it from a service:
+
+```blood
+@derive(mcp.ToolService)
+pub shareable service readme.Greeter {
+    /// Says hello.
+    fn greet(name: str, excited: Option<bool>) -> str fails { mcp.ToolError };
+}
+
+pub layer readme.Greeter.Live: readme.Greeter {
+    fn greet(name: str, excited: Option<bool>) -> str fails { mcp.ToolError } {
+        if name.is_empty() { fail mcp.ToolError { message: "name is empty" } }
+        if excited ?? false { "Hello, ${name}!" } else { "Hello, ${name}." }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, readme.Greeter.Live, readme.Greeter.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        mcp.serve_stdio(mcp.Server { info: mcp.Implementation { name: "greeter", version: "1.0.0" } }, 4)
+    }
+    0
+}
+```
+
+`@derive(mcp.ToolService)` writes `layer readme.Greeter.Tools: mcp.Tools needs { readme.Greeter }`.
+The service stays an ordinary Blood service: other code calls it directly, and a test can
+provide a different layer for it. Each operation becomes a tool:
+
+- **Name and description:** the operation's name and its doc comment.
+- **Input schema:** built from the parameters' types:
+
+  | Blood type | JSON Schema |
+  |---|---|
+  | `str` | `string` |
+  | `bool` | `boolean` |
+  | unsigned integers | `integer` with `minimum: 0` |
+  | signed integers | `integer` |
+  | `f32`, `f64` | `number` |
+  | `Vec<T>` | `array` of `T` |
+  | `Map<str, V>` | `object` whose values are `V` |
+  | `std.json.Value` | any value |
+  | a struct | `object` with one property per public field |
+  | an enum without fields | `string` with an `enum` of the variant names |
+
+  An `Option<T>` parameter or field is optional and also accepts `null`; everything else is
+  required. A parameter of type `mcp.Ctx` isn't an argument: it receives the request's context
+  (see [While a request runs](#while-a-request-runs)).
+- **Arguments:** each one decodes with `std.Json`. A missing or mistyped argument is an
+  `INVALID_PARAMS` protocol error, and so is an unknown tool name.
+- **Result:** depends on the return type:
+
+  | Return type | Result |
+  |---|---|
+  | `str` | Text content |
+  | `mcp.CallToolResult` | Returned as is |
+  | `()` | An empty result |
+  | a struct | `structuredContent`, an `outputSchema` from the struct, and the same JSON as text |
+  | any other `std.Json` type | Its JSON as text |
+
+- **Failures:** an operation may fail only `mcp.ToolError` (the tool ran and failed; the client
+  gets `isError: true` and the message) and `mcp.RpcError` (a protocol error). The deriver
+  refuses any other failure type.
+
+The deriver can't read `@std.Json(rename: ...)` and `rename_all`, so a schema names fields as
+they're declared. A type that renames its keys gets a schema that doesn't match its JSON. It
+also can't read doc comments on struct fields, so field schemas have no `description`. Enums
+whose variants carry fields have no schema and are refused. When you need any of these, write
+the `mcp.Tools` layer by hand.
+
+### Writing the tools layer by hand
+
+A hand-written `mcp.Tools` layer controls the schemas and the dispatch:
+
 ```blood
 @derive(std.Json)
 priv struct GreetArgs { name: str }
@@ -41,21 +114,9 @@ priv layer GreeterTools: mcp.Tools {
         }
     }
 }
-
-pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
-        mcp.serve_stdio(mcp.Server { info: mcp.Implementation { name: "greeter", version: "1.0.0" } }, 4)
-    }
-    0
-}
 ```
 
-A tool fails in one of two ways:
-
-- `mcp.ToolError` means the tool ran and failed. The client gets a result with `isError: true`,
-  so the model can read the message.
-- `mcp.RpcError` is a protocol error: an unknown tool, or arguments that don't fit.
-  `mcp.decode_args<T>` fails with `INVALID_PARAMS` when the arguments don't decode as `T`.
+`mcp.decode_args<T>` fails with `INVALID_PARAMS` when the arguments don't decode as `T`.
 
 ## Streamable HTTP
 
@@ -147,16 +208,58 @@ ends. Requests run on up to `workers` tasks, so a handler waiting on the client 
 say) doesn't stop the server from reading the reply. Nothing else may write to standard
 output; log to standard error.
 
+## Limitations
+
+### SSE streams
+
+- **Every open stream holds a worker.** A `tools/call`, `prompts/get` or `resources/read`
+  holds its connection's worker until the handler returns. So does a standalone `GET` stream
+  for as long as the client keeps it open, and a resumed stream until it ends. With the default
+  `workers: 16`, 16 slow tool calls or open `GET` streams stop the server from accepting new
+  connections, which then wait in the listen backlog. Raise `HttpConfig.workers` for servers
+  with long calls or many listening clients.
+- **Stream messages stay in memory.**
+  - A request's stream keeps its messages until they're delivered. If the connection dropped
+    (or the handler called `mcp.close_connection`), they wait for a client to resume with
+    `Last-Event-ID`, or for the session to end.
+  - A standalone `GET` stream keeps every message sent on it for as long as it's open.
+  - Sessions never expire, so a client that never sends `DELETE` leaves its session and its
+    streams behind until the server stops.
+- **A standalone stream can't be resumed.** It's dropped when its connection closes. A
+  `Last-Event-ID` naming it gets `404`, and what was sent while no client listened is lost.
+- **No standalone stream means no notification.** A message that isn't part of a request,
+  such as `mcp.resource_updated`, goes only to the session's standalone stream. When none is
+  open, the message is dropped.
+- **Waiting is polling.** A resumed stream checks for new messages every 10 ms. A handler
+  waiting on the client (`mcp.request`, `mcp.sample_text`, `mcp.elicit`) checks for the reply
+  every 5 ms.
+- **Writes to one socket aren't serialized.** On a standalone stream, the 15-second keep-alive
+  comment and a notification from another task could interleave on the wire. Request streams
+  are written by one task and aren't affected.
+- **The HTTP subset is small.** HTTP/1.1 only, with no TLS. Request bodies need a
+  `Content-Length`; a chunked request gets `411`.
+
+### Cancellation
+
+- **`notifications/cancelled` is ignored.** The handler runs to the end, and its response is
+  still sent. The spec says a receiver SHOULD NOT respond to a cancelled request.
+- **A request to the client doesn't stop early.** `mcp.request`, `mcp.sample_text` and
+  `mcp.elicit` wait for their full timeout (60 s by default) even when the client has gone
+  away or cancelled the request.
+- **A dropped connection doesn't cancel.** This follows the spec: disconnection isn't
+  cancellation. The handler finishes, and its messages wait for a resume.
+- **Stopping the server isn't immediate.** Cancelling the task scope of `serve_http` stops
+  accepting connections and ends idle and streaming connections within about a second. A
+  handler that's running continues until it next sleeps, waits on a socket or returns.
+
 ## Not yet
 
 - The 2026-07-28 revision (`server/discover`, stateless requests, multi-round tool calls).
 - A client.
 - Authorization.
 - The Tasks, Events and Skills extensions.
-- Cancellation: a cancelled request runs to the end.
 - `listChanged` notifications and pagination: lists are returned whole.
-- Typed tools derived from a Blood `service`. For now, input schemas are JSON text and
-  arguments decode with `mcp.decode_args<T>`.
+- Derived resources and prompts: their layers are written by hand.
 
 ## Testing
 
@@ -168,11 +271,12 @@ blood check && blood lint
 | File | Covers |
 |---|---|
 | `dispatch_tests.blood` | Parsing, every method, errors, logging levels, progress, a server-to-client request round trip |
+| `derive_tools_tests.blood` | `@derive(mcp.ToolService)`: schemas, argument decoding, results, failures, `mcp.Ctx` |
 | `http_transport_tests.blood` | Status codes and headers over a real socket |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |
 | `readme_tests.blood` | The examples in this README |
 | `conformance_tests.blood` | The official conformance kit in Docker (all 2025-11-25 scenarios, then `server-sse-polling` alone) |
-| `python_sdk_tests.blood` | The Python SDK client in Docker |
+| `python_sdk_tests.blood` | The Python SDK client in Docker, against the fixtures and a derived service (the SDK checks structured content against the output schema) |
 
 The Docker-backed tests use
 [blood-testcontainers](https://github.com/jamesward/blood-testcontainers). They run the kit and

@@ -61,3 +61,49 @@ test "interop: the Python SDK client lists, calls, reads and gets prompts" {
         assert logs.stdout == "server blood-mcp-conformance\ntools 14\ntext This is a simple text response for testing.\nerror True\nprompt Arguments received: arg1=a, arg2=b\nresource This is the content of the static text resource.\ndone\n"
     }
 }
+
+const PYTHON_DERIVED_CLIENT: str = """
+import asyncio, json, sys
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+async def main(url):
+    async with streamablehttp_client(url) as (read, write, _):
+        async with ClientSession(read, write) as s:
+            await s.initialize()
+            tools = {t.name: t for t in (await s.list_tools()).tools}
+            print("forecast output schema", tools["forecast"].outputSchema is not None)
+            # The SDK checks structuredContent against the output schema.
+            r = await s.call_tool("forecast", {"city": "Oslo", "days": 2})
+            print("structured", json.dumps(r.structuredContent, sort_keys=True))
+            r = await s.call_tool("forecast", {"city": "Atlantis", "days": 1})
+            print("error", r.isError, r.content[0].text)
+            r = await s.call_tool("sum", {"values": [1, 2, 3]})
+            print("sum", r.content[0].text)
+
+asyncio.run(main(sys.argv[1]))
+"""
+
+test "interop: the Python SDK client validates a derived tool's structured output" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        if !testcontainers.available() { return }
+        ensure_python_image()?
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let spec = testcontainers.Spec {
+            image: python_image(),
+            cmd: ["python", "-c", PYTHON_DERIVED_CLIENT, "http://localhost:${port}/mcp"],
+            network: .Host,
+            pull: .Never,
+        }
+        let (code, logs) = scope {
+            let server = fork { mcp.serve_http(mcp.Server { info: mcp.Implementation { name: "weather", version: "1" } }, mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            testcontainers.with_container(spec) { c => (c.wait(120_000)?, c.logs()?) }?
+        }
+        if code != 0 { let _ = dbg(logs.stderr) }
+        assert code == 0
+        assert logs.stdout == "forecast output schema True\nstructured {\"city\": \"Oslo\", \"high\": 20, \"note\": null, \"unit\": \"Celsius\"}\nerror True no forecast under water\nsum 6\n"
+    }
+}

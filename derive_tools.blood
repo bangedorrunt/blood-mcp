@@ -1,0 +1,325 @@
+/// `@derive(mcp.ToolService)` on a `service` writes `layer {T}.Tools: mcp.Tools needs { T }`.
+/// Each operation is a tool:
+///
+/// - Its name is the operation's name and its description the operation's doc comment.
+/// - Its input schema comes from the parameters' types, with each field's doc comment as its
+///   description. An `Option` parameter is optional, every other one required. A parameter of
+///   type `mcp.Ctx` isn't an argument: it receives the request's context.
+/// - Its result comes from the return type: a `str` is text content, an `mcp.CallToolResult`
+///   is returned as is, `()` is an empty result, a struct is structured content (with an
+///   output schema) plus its JSON as text, and any other `std.Json` type is its JSON as text.
+/// - An operation may fail only `mcp.ToolError` and `mcp.RpcError`.
+namespace mcp
+
+@deriver(
+    mcp.internal.derive_tools,
+    outputs: ["layer {T}.Tools"],
+    uses: [
+        mcp.Tools, mcp.Ctx, mcp.CallToolResult, mcp.ToolError, mcp.RpcError,
+        mcp.internal.tool, mcp.internal.ToolSpec, mcp.internal.unknown_tool, mcp.internal.arg,
+        mcp.internal.text_result, mcp.internal.unit_result, mcp.internal.json_result, mcp.internal.structured_result,
+    ],
+)
+pub trait mcp.ToolService {}
+
+/// What a derived `list` body knows about one tool.
+pub struct mcp.internal.ToolSpec {
+    pub name: str
+    pub description: str
+    pub input_schema: str
+    pub output_schema: str
+}
+
+/// A tool description, for derived `list` bodies.
+pub fn mcp.internal.tool(spec: mcp.internal.ToolSpec) -> mcp.Tool {
+    let d: Option<str> = if spec.description.is_empty() { .None } else { .Some(spec.description.clone()) }
+    mcp.Tool { name: spec.name.clone(), description: d, input_schema: spec.input_schema.clone(), output_schema: spec.output_schema.clone() }
+}
+
+/// The failure for a tool name no operation has.
+pub fn mcp.internal.unknown_tool(name: str) -> mcp.CallToolResult fails { mcp.RpcError } {
+    fail mcp.RpcError.not_found("tool ${name}")
+}
+
+/// Argument `name` of `args`, decoded as `T`. A missing (or `null`) argument decodes as JSON
+/// `null` when it isn't `required`, which an `Option` reads as `None`.
+pub fn mcp.internal.arg<T: std.Json>(args: std.json.Value, name: str, required: bool) -> T fails { mcp.RpcError } {
+    let text = match args.get_view(name) {
+        .Some(v) => v.encode(),
+        .None => {
+            if required { fail mcp.RpcError.invalid_params("missing argument \"${name}\"") }
+            "null"
+        },
+    }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        e => fail mcp.RpcError.invalid_params("argument \"${name}\": ${e.format()}"),
+    }
+}
+
+pub fn mcp.internal.text_result(text: str) -> mcp.CallToolResult { mcp.CallToolResult.text(text) }
+
+pub fn mcp.internal.unit_result(_done: ()) -> mcp.CallToolResult { mcp.CallToolResult {} }
+
+/// `value` as JSON text content.
+pub fn mcp.internal.json_result<T: std.Json>(value: T) -> mcp.CallToolResult {
+    mcp.CallToolResult.text(std.json.encode(value))
+}
+
+/// `value` (a JSON object) as structured content, with the same JSON as text content for
+/// clients that don't read structured content.
+pub fn mcp.internal.structured_result<T: std.Json>(value: T) -> mcp.CallToolResult {
+    let text = std.json.encode(value)
+    mcp.CallToolResult { content: [mcp.text(text)], structured: text }
+}
+
+priv struct ToolUses {
+    tools: std.meta.Def
+    ctx: std.meta.Def
+    call_result: std.meta.Def
+    tool_error: std.meta.Def
+    rpc_error: std.meta.Def
+    tool: std.meta.Def
+    spec: std.meta.Def
+    unknown_tool: std.meta.Def
+    arg: std.meta.Def
+    text_result: std.meta.Def
+    unit_result: std.meta.Def
+    json_result: std.meta.Def
+    structured_result: std.meta.Def
+}
+
+/// How deep a parameter's type may nest before its schema is refused (it also stops a type that
+/// contains itself through a `Vec`).
+const SCHEMA_MAX_DEPTH: u64 = 16
+
+@budget(max_steps: 20000000)
+pub fn mcp.internal.derive_tools(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        mcp.internal.tools_plan(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}
+
+priv fn mcp.internal.tool_uses(s: std.meta.Schema) -> ToolUses fails { std.meta.Refused } {
+    ToolUses {
+        tools: std.meta.declared_use(s, "mcp.Tools")?,
+        ctx: std.meta.declared_use(s, "mcp.Ctx")?,
+        call_result: std.meta.declared_use(s, "mcp.CallToolResult")?,
+        tool_error: std.meta.declared_use(s, "mcp.ToolError")?,
+        rpc_error: std.meta.declared_use(s, "mcp.RpcError")?,
+        tool: std.meta.declared_use(s, "mcp.internal.tool")?,
+        spec: std.meta.declared_use(s, "mcp.internal.ToolSpec")?,
+        unknown_tool: std.meta.declared_use(s, "mcp.internal.unknown_tool")?,
+        arg: std.meta.declared_use(s, "mcp.internal.arg")?,
+        text_result: std.meta.declared_use(s, "mcp.internal.text_result")?,
+        unit_result: std.meta.declared_use(s, "mcp.internal.unit_result")?,
+        json_result: std.meta.declared_use(s, "mcp.internal.json_result")?,
+        structured_result: std.meta.declared_use(s, "mcp.internal.structured_result")?,
+    }
+}
+
+priv fn mcp.internal.tools_plan(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let u = mcp.internal.tool_uses(s)?
+    let info = std.meta.def_info(s, s.target)
+    let std.meta.DefShape.Service { ops, .. } = info.shape else {
+        fail std.meta.Refused { field: "", reason: "`@derive(mcp.ToolService)` applies to a `service`" }
+    }
+    if ops.is_empty() {
+        fail std.meta.Refused { field: "", reason: "`@derive(mcp.ToolService)` needs at least one operation" }
+    }
+    let b = std.meta.builder(s)
+    let target_ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: s.target, args: [] })
+    let tools: Vec<std.meta.Expr> = []
+    let arms: Vec<std.meta.MatchArm> = []
+    for op in ops {
+        let sig = op.sig
+        for f in sig.fails {
+            if f.id != u.tool_error.id && f.id != u.rpc_error.id {
+                let what = std.meta.def_info(s, f).path
+                fail std.meta.Refused { field: sig.name.clone(), reason: "tool `${sig.name}` may fail only `mcp.ToolError` and `mcp.RpcError`, not `${what}`" }
+            }
+        }
+        let input = mcp.internal.input_schema(s, u, sig)?
+        let output = mcp.internal.output_schema(s, u, sig)?
+        let n = sig.name.clone()
+        let d = op.doc.trim()
+        tools.push(quote { $(u.tool)($(u.spec) { name: $n, description: $d, input_schema: $input, output_schema: $output }) })
+        let args: Vec<std.meta.CallArg> = []
+        for p in sig.params {
+            let value = if mcp.internal.is_def(s, p.ty, u.ctx) {
+                std.meta.param(mut b, 0)
+            } else {
+                let args_p = std.meta.param(mut b, 2)
+                let pname = p.name.clone()
+                let required = !mcp.internal.is_option(s, p.ty)
+                quote { $(u.arg)::<$(p.ty)>($args_p, $pname, $required)? }
+            }
+            args.push(std.meta.CallArg { convention: p.convention, value })
+        }
+        let raw_call = quote { $(s.target).$(sig.name)(..$args) }
+        let call = if sig.fails.len() > 0 { quote { $raw_call? } } else { raw_call }
+        let body = mcp.internal.result_expr(mut b, s, u, sig.return_type, call)
+        arms.push(std.meta.arm(mut b, std.meta.str_pat(mut b, n), body))
+    }
+    let name_p = std.meta.param(mut b, 1)
+    let fallback = quote { $(u.unknown_tool)($name_p)? }
+    arms.push(std.meta.arm(mut b, std.meta.wild_pat(mut b), fallback))
+    let list_body = quote { [..$tools] }
+    let scrutinee = std.meta.param(mut b, 1)
+    let call_body = std.meta.match_expr(mut b, scrutinee, arms)
+    let layer = std.meta.Item.Layer {
+        name: "${info.name}.Tools",
+        params: [],
+        needs: [target_ty],
+        ops: [
+            std.meta.ImplFn { name: "list", overflow: .Default, body: list_body },
+            std.meta.ImplFn { name: "call", overflow: .Default, body: call_body },
+        ],
+        target: .Some(u.tools),
+    }
+    std.meta.items(b, [layer])
+}
+
+/// The expression turning `call`'s value (of type `ret`) into an `mcp.CallToolResult`.
+priv fn mcp.internal.result_expr(mut b: std.meta.Builder, s: std.meta.Schema, u: ToolUses, ret: std.meta.Ty, call: std.meta.Expr) -> std.meta.Expr {
+    match std.meta.ty_node(s, ret) {
+        std.meta.TyNode.Str => quote { $(u.text_result)($call) },
+        std.meta.TyNode.Unit => quote { $(u.unit_result)($call) },
+        _ => {
+            if mcp.internal.is_def(s, ret, u.call_result) { return call }
+            if mcp.internal.is_struct(s, ret) { return quote { $(u.structured_result)::<$ret>($call) } }
+            quote { $(u.json_result)::<$ret>($call) }
+        },
+    }
+}
+
+/// The tool's input schema: an object with one property per parameter (`mcp.Ctx` aside).
+priv fn mcp.internal.input_schema(s: std.meta.Schema, u: ToolUses, sig: std.meta.FnSig) -> str fails { std.meta.Refused } {
+    let props: Vec<str> = []
+    let required: Vec<str> = []
+    for p in sig.params {
+        if mcp.internal.is_def(s, p.ty, u.ctx) { continue }
+        let schema = mcp.internal.schema_of(s, p.ty, p.name, "", 0)?
+        props.push("${std.json.encode(p.name)}:${schema}")
+        if !mcp.internal.is_option(s, p.ty) { required.push(std.json.encode(p.name)) }
+    }
+    mcp.internal.object_schema(props, required)
+}
+
+/// The tool's output schema: a struct's schema, or `""` for any other return type.
+priv fn mcp.internal.output_schema(s: std.meta.Schema, u: ToolUses, sig: std.meta.FnSig) -> str fails { std.meta.Refused } {
+    let ret = sig.return_type
+    if mcp.internal.is_def(s, ret, u.call_result) || !mcp.internal.is_struct(s, ret) { return "" }
+    mcp.internal.schema_of(s, ret, sig.name, "", 0)?
+}
+
+priv fn mcp.internal.object_schema(props: Vec<str>, required: Vec<str>) -> str {
+    let out = "{\"type\":\"object\",\"properties\":{${std.text.join(props, ",")}}"
+    if !required.is_empty() { out.push(",\"required\":[${std.text.join(required, ",")}]") }
+    out.push("}")
+    out
+}
+
+/// The JSON Schema for a value of type `t`, described by `doc` when it isn't empty. `field`
+/// names the parameter or field in a refusal.
+priv fn mcp.internal.schema_of(s: std.meta.Schema, t: std.meta.Ty, field: str, doc: str, depth: u64) -> str fails { std.meta.Refused } {
+    if depth > SCHEMA_MAX_DEPTH {
+        fail std.meta.Refused { field: field.clone(), reason: "`${field}`'s type nests too deeply for a JSON Schema" }
+    }
+    let base = match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Str => "\"type\":\"string\"",
+        std.meta.TyNode.Bool => "\"type\":\"boolean\"",
+        std.meta.TyNode.Scalar { kind } => match kind {
+            .U8 | .U16 | .U32 | .U64 => "\"type\":\"integer\",\"minimum\":0",
+            .I8 | .I16 | .I32 | .I64 => "\"type\":\"integer\"",
+            .F16 | .F32 | .F64 => "\"type\":\"number\"",
+            .Bool => "\"type\":\"boolean\"",
+        },
+        std.meta.TyNode.View { elem } => return mcp.internal.schema_of(s, elem, field, doc, depth + 1)?,
+        std.meta.TyNode.Named { def, args } => {
+            let d = std.meta.def_info(s, def)
+            if d.path == "std.Option" && args.len() == 1 {
+                return mcp.internal.nullable(mcp.internal.schema_of(s, args[0], field, doc, depth + 1)?)
+            }
+            if d.path == "std.Vec" && args.len() == 1 {
+                let items = mcp.internal.schema_of(s, args[0], field, "", depth + 1)?
+                "\"type\":\"array\",\"items\":${items}"
+            } else if d.path == "std.Map" && args.len() == 2 {
+                let values = mcp.internal.schema_of(s, args[1], field, "", depth + 1)?
+                "\"type\":\"object\",\"additionalProperties\":${values}"
+            } else if d.path == "std.json.Value" {
+                ""
+            } else {
+                match d.shape {
+                    std.meta.DefShape.Struct { fields, .. } => {
+                        let props: Vec<str> = []
+                        let required: Vec<str> = []
+                        for f in fields {
+                            if f.private { continue }
+                            let fs = mcp.internal.schema_of(s, f.ty, f.name, f.doc.trim(), depth + 1)?
+                            props.push("${std.json.encode(f.name)}:${fs}")
+                            if f.default is .Required && !mcp.internal.is_option(s, f.ty) { required.push(std.json.encode(f.name)) }
+                        }
+                        let obj = mcp.internal.object_schema(props, required)
+                        obj[1..obj.len() - 1].clone()
+                    },
+                    std.meta.DefShape.Enum { variants, .. } => {
+                        let names: Vec<str> = []
+                        for v in variants {
+                            if !v.fields.is_empty() {
+                                fail std.meta.Refused { field: field.clone(), reason: "`${field}`: only enums whose variants carry no fields have a JSON Schema here (`${d.name}.${v.name}` has fields)" }
+                            }
+                            names.push(std.json.encode(v.name))
+                        }
+                        "\"type\":\"string\",\"enum\":[${std.text.join(names, ",")}]"
+                    },
+                    _ => fail std.meta.Refused { field: field.clone(), reason: "`${field}`: no JSON Schema for `${d.path}`" },
+                }
+            }
+        },
+        _ => fail std.meta.Refused { field: field.clone(), reason: "`${field}`: no JSON Schema for its type" },
+    }
+    let parts: Vec<str> = []
+    if !base.is_empty() { parts.push(base) }
+    if !doc.is_empty() { parts.push("\"description\":${std.json.encode(doc)}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// `schema` widened to also accept `null`, which is how `std.Json` writes `Option.None`:
+/// `"type":"string"` becomes `"type":["string","null"]`; an enum or an untyped schema is
+/// wrapped in `anyOf`.
+priv fn mcp.internal.nullable(schema: str) -> str {
+    let head = "{\"type\":\""
+    if schema.starts_with(head) && !schema.contains("\"enum\"") {
+        let rest = schema[head.len()..schema.len()]
+        let close = (try rest.find("\"")).ok() ?? return "{\"anyOf\":[${schema},{\"type\":\"null\"}]}"
+        return "{\"type\":[\"${rest[0..close]}\",\"null\"]${rest[close + 1..rest.len()]}"
+    }
+    if schema == "{}" { return schema.clone() }
+    "{\"anyOf\":[${schema},{\"type\":\"null\"}]}"
+}
+
+priv fn mcp.internal.is_def(s: std.meta.Schema, t: std.meta.Ty, def: std.meta.Def) -> bool {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def: d, .. } => d.id == def.id,
+        std.meta.TyNode.View { elem } => mcp.internal.is_def(s, elem, def),
+        _ => false,
+    }
+}
+
+priv fn mcp.internal.is_option(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def, .. } => std.meta.def_info(s, def).path == "std.Option",
+        _ => false,
+    }
+}
+
+priv fn mcp.internal.is_struct(s: std.meta.Schema, t: std.meta.Ty) -> bool {
+    match std.meta.ty_node(s, t) {
+        std.meta.TyNode.Named { def, .. } => std.meta.def_info(s, def).shape is std.meta.DefShape.Struct,
+        _ => false,
+    }
+}

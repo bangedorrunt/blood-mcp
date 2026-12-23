@@ -1,0 +1,153 @@
+namespace derived
+
+@derive(std.Json, Copy, Eq, std.Show)
+pub enum derived.Unit {
+    Celsius
+    Fahrenheit
+}
+
+@derive(std.Json)
+pub struct derived.Forecast {
+    pub city: str
+    pub high: i64
+    pub unit: derived.Unit
+    pub note: Option<str> = .None
+}
+
+@derive(mcp.ToolService)
+pub shareable service derived.Weather {
+    /// Says hello.
+    fn hello(name: str) -> str;
+    /// The forecast for a city.
+    fn forecast(city: str, days: u64, unit: Option<derived.Unit>) -> derived.Forecast fails { mcp.ToolError };
+    /// Adds numbers.
+    fn sum(values: Vec<i64>) -> i64;
+    /// Logs, then answers.
+    fn chatty(ctx: mcp.Ctx, text: str) -> mcp.CallToolResult;
+    /// Does nothing.
+    fn noop();
+    /// Echoes any JSON value.
+    fn echo(value: std.json.Value) -> std.json.Value;
+    /// Counts entries.
+    fn tally(counts: Map<str, u64>) -> u64;
+}
+
+pub layer derived.WeatherLive: derived.Weather needs { mcp.Sessions } {
+    fn hello(name: str) -> str { "Hello, ${name}!" }
+    fn forecast(city: str, days: u64, unit: Option<derived.Unit>) -> derived.Forecast fails { mcp.ToolError } {
+        if city == "Atlantis" { fail mcp.ToolError { message: "no forecast under water" } }
+        derived.Forecast { city: city.clone(), high: days.to_i64() * 10, unit: unit ?? .Celsius }
+    }
+    fn sum(values: Vec<i64>) -> i64 {
+        let t: i64 = 0
+        for v in values { t += v }
+        t
+    }
+    fn chatty(ctx: mcp.Ctx, text: str) -> mcp.CallToolResult {
+        mcp.log(ctx, .Info, "chatty got ${text}")
+        mcp.CallToolResult.text(text)
+    }
+    fn noop() {}
+    fn echo(value: std.json.Value) -> std.json.Value { value.clone() }
+    fn tally(counts: Map<str, u64>) -> u64 {
+        let t: u64 = 0
+        counts.for_each { _k, v => t += v }
+        t
+    }
+}
+
+priv fn ctx() -> mcp.Ctx { mcp.Ctx { session: "", stream: 0 } }
+
+priv fn call_json(name: str, args: str) -> str needs { mcp.Tools } fails { mcp.ToolError, mcp.RpcError, std.json.Bad } {
+    std.json.encode(mcp.Tools.call(ctx(), name, std.json.Value.parse(args)?)?)
+}
+
+priv fn tool_named(name: str) -> mcp.Tool needs { mcp.Tools } fails { NotFound } {
+    for t in mcp.Tools.list() {
+        if t.name == name { return t.clone() }
+    }
+    fail NotFound {}
+}
+
+test "derive: each operation is a tool described by its doc comment" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        let names = mcp.Tools.list().map { t => t.name.clone() }
+        assert names == ["hello", "forecast", "sum", "chatty", "noop", "echo", "tally"]
+        assert tool_named("hello")?.description == .Some("Says hello.")
+    }
+}
+
+test "derive: input schemas come from parameter types" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        assert tool_named("hello")?.input_schema == "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}"
+        assert tool_named("forecast")?.input_schema == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"days\":{\"type\":\"integer\",\"minimum\":0},\"unit\":{\"anyOf\":[{\"type\":\"string\",\"enum\":[\"Celsius\",\"Fahrenheit\"]},{\"type\":\"null\"}]}},\"required\":[\"city\",\"days\"]}"
+        assert tool_named("sum")?.input_schema == "{\"type\":\"object\",\"properties\":{\"values\":{\"type\":\"array\",\"items\":{\"type\":\"integer\"}}},\"required\":[\"values\"]}"
+        // `mcp.Ctx` isn't an argument.
+        assert tool_named("chatty")?.input_schema == "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\"}},\"required\":[\"text\"]}"
+        assert tool_named("noop")?.input_schema == "{\"type\":\"object\",\"properties\":{}}"
+        assert tool_named("echo")?.input_schema == "{\"type\":\"object\",\"properties\":{\"value\":{}},\"required\":[\"value\"]}"
+        assert tool_named("tally")?.input_schema == "{\"type\":\"object\",\"properties\":{\"counts\":{\"type\":\"object\",\"additionalProperties\":{\"type\":\"integer\",\"minimum\":0}}},\"required\":[\"counts\"]}"
+    }
+}
+
+test "derive: a struct result has an output schema and structured content" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        assert tool_named("forecast")?.output_schema == "{\"type\":\"object\",\"properties\":{\"city\":{\"type\":\"string\"},\"high\":{\"type\":\"integer\"},\"unit\":{\"type\":\"string\",\"enum\":[\"Celsius\",\"Fahrenheit\"]},\"note\":{\"type\":[\"string\",\"null\"]}},\"required\":[\"city\",\"high\",\"unit\"]}"
+        assert tool_named("hello")?.output_schema == ""
+        let r = call_json("forecast", "{\"city\":\"Oslo\",\"days\":2,\"unit\":\"Fahrenheit\"}")?
+        assert r == "{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"city\\\":\\\"Oslo\\\",\\\"high\\\":20,\\\"unit\\\":\\\"Fahrenheit\\\",\\\"note\\\":null}\"}],\"structuredContent\":{\"city\":\"Oslo\",\"high\":20,\"unit\":\"Fahrenheit\",\"note\":null}}"
+    }
+}
+
+test "derive: arguments decode by type, and optional ones may be left out" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        assert call_json("hello", "{\"name\":\"Blood\"}")? == "{\"content\":[{\"type\":\"text\",\"text\":\"Hello, Blood!\"}]}"
+        assert call_json("sum", "{\"values\":[1,2,3]}")? == "{\"content\":[{\"type\":\"text\",\"text\":\"6\"}]}"
+        let r = call_json("forecast", "{\"city\":\"Oslo\",\"days\":1}")?
+        assert r.contains("\"unit\":\"Celsius\"")
+        assert call_json("noop", "{}")? == "{\"content\":[]}"
+        assert call_json("echo", "{\"value\":[1,{\"a\":null}]}")? == "{\"content\":[{\"type\":\"text\",\"text\":\"[1,{\\\"a\\\":null}]\"}]}"
+        assert call_json("tally", "{\"counts\":{\"a\":2,\"b\":3}}")? == "{\"content\":[{\"type\":\"text\",\"text\":\"5\"}]}"
+    }
+}
+
+/// The JSON-RPC error code `tools/call` with `args` answers, or `0` for a result.
+priv fn error_code(name: str, args: str) -> i64 needs { mcp.Tools } {
+    let v = std.json.Value.parse(args) ?? std.json.Value.Null
+    try {
+        let _ = mcp.Tools.call(ctx(), name, v)?
+        0
+    } catch {
+        mcp.RpcError { code, .. } => code,
+        mcp.ToolError { .. } => 1,
+    }
+}
+
+test "derive: missing or mistyped arguments are invalid params" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        assert error_code("hello", "{}") == -32602
+        assert error_code("sum", "{\"values\":\"no\"}") == -32602
+        assert error_code("nope", "{}") == -32602
+        assert error_code("hello", "{\"name\":\"x\"}") == 0
+    }
+}
+
+test "derive: a tool's ToolError becomes an error result through the server" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let server = mcp.Server { info: mcp.Implementation { name: "weather", version: "1" } }
+        let reply = mcp.handle(server, "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"forecast\",\"arguments\":{\"city\":\"Atlantis\",\"days\":1}}}")?)
+        assert reply == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"no forecast under water\"}],\"isError\":true}}"
+    }
+}
+
+test "derive: a Ctx parameter receives the request's context" {
+    provide { std.sys.Host, mcp.Sessions.Memory, derived.WeatherLive, derived.Weather.Tools } {
+        mcp.Sessions.open("s")
+        let stream = mcp.Sessions.open_stream("s", .Detached)
+        let r = mcp.Tools.call(mcp.Ctx { session: "s", stream }, "chatty", std.json.Value.parse("{\"text\":\"hi\"}")?)?
+        assert std.json.encode(r) == "{\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}"
+        let events = mcp.Sessions.backlog(stream, 0).events
+        assert events.len() == 1
+        assert events[0].1.contains("chatty got hi")
+    }
+}
