@@ -124,7 +124,7 @@ test "webhooks: TTLs are clamped, and no expiry gets the longest" {
 }
 
 test "webhooks: subscribe verifies the endpoint, then delivers signed events in order" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -166,7 +166,7 @@ test "webhooks: subscribe verifies the endpoint, then delivers signed events in 
 }
 
 test "webhooks: a failed POST is retried with the same webhook-id" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -185,7 +185,7 @@ test "webhooks: a failed POST is retried with the same webhook-id" {
 }
 
 test "webhooks: an endpoint that doesn't echo the challenge, or isn't there, is -32027" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let secret = mcp.parse_webhook_secret(HOOK_SECRET)?
@@ -208,12 +208,12 @@ test "webhooks: an endpoint that doesn't echo the challenge, or isn't there, is 
 }
 
 test "webhooks: what events/subscribe refuses before contacting anyone" {
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig {}) } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig {}), std.Log.Null } {
         // SEP-3415: an authenticated principal is required.
         let anon = ev_modern("events/subscribe", subscribe_params("https://hooks.example.com/in", 100, ""))?
         assert anon.body.contains("\"code\":-32024")
     }
-    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig { anonymous: true }) } {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(mcp.WebhookConfig { anonymous: true }), std.Log.Null } {
         let http_url = ev_modern("events/subscribe", subscribe_params("http://hooks.example.com/in", 100, ""))?
         assert http_url.body.contains("\"code\":-32602")
         let bad_secret = ev_modern("events/subscribe", "\"name\":\"clock.tick\",\"delivery\":{\"url\":\"https://hooks.example.com/in\",\"secret\":\"hunter2\"},")?
@@ -233,7 +233,7 @@ test "webhooks: what events/subscribe refuses before contacting anyone" {
 }
 
 test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let url = "http://127.0.0.1:${hook_port}/in"
@@ -267,7 +267,7 @@ test "webhooks: a refresh keeps the id and reports delivery; unsubscribe ends it
 }
 
 test "webhooks: a subscription the event type refuses ends with a terminated envelope" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.Memory(hook_config()), std.Log.Null } {
         let (hooks, hook_port) = hook_listener()?
         defer std.sys.Net.close_quiet(move hooks)
         let secret = mcp.parse_webhook_secret(HOOK_SECRET)?

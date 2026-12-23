@@ -354,7 +354,7 @@ priv layer Ticks: mcp.Events needs { std.sys.Clock } {
 }
 
 test "readme: an event type read with a check function, followed by the client" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, Ticks, mcp.Webhooks.Memory(mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }) } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None, Ticks, mcp.Webhooks.Memory(mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }), std.Log.Null } {
         let config = mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
         assert config.min_ttl_ms == 60_000
         let listener = mcp.listen_local(0)?

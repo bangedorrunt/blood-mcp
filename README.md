@@ -485,6 +485,11 @@ let config = mcp.WebhookConfig { max_ttl_ms: 900_000, default_ttl_ms: 900_000 }
   `events/subscribe` is `ResourceExhausted` (`-32025`).
 - `mcp.Webhooks.list()` describes the live subscriptions without their URLs, secrets or
   arguments, for a health page.
+- **Logging.** `mcp.Webhooks.Memory` logs to `std.Log` (target `mcp.webhooks`): each
+  `events/subscribe` and `events/unsubscribe` with its arguments and outcome, each POST with its
+  `webhook-id`, kind, attempt, outcome and duration, and each retry given up, suspension,
+  expiry and termination. Callback URLs are logged without their query, and secrets never.
+  Provide a `std.Log` layer for it (`std.Log.Null` drops them).
 
 ### Known clients
 

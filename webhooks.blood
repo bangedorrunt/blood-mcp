@@ -187,20 +187,33 @@ priv enum PostOutcome {
 }
 
 /// Webhook delivery with subscriptions in memory.
-pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { mcp.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let state: std.sync.Shared<std.sync.Mutex<HookState>> = std.sync.Shared.new_mutex<HookState>(HookState {})
 
     fn enabled() -> bool { true }
     fn workers() -> u64 { config.workers }
 
     fn subscribe(params: std.json.Value, caller: mcp.WebhookCaller) -> str fails { mcp.RpcError } {
-        mcp.subscribe_hook(config, state, params, caller) catch {
+        let name = (params.get_view("name") ?? std.json.Value.Null).as_str() ?? ""
+        let url = mcp.url_shown(((params.get_view("delivery") ?? std.json.Value.Null).get_view("url") ?? std.json.Value.Null).as_str() ?? "")
+        let args = (params.get_view("arguments") ?? std.json.Value.Null).encode()
+        let cursor_in = mcp.cursor_json((params.get_view("cursor") ?? std.json.Value.Null).as_str())
+        let started = std.sys.Clock.now()
+        let result = mcp.subscribe_hook(config, state, params, caller) catch {
             mcp.RpcError { code, message, data } => {
                 // ChatGPT knows CallbackEndpointError by the code of the draft it implements.
                 let c = if caller.chatgpt && code == mcp.CALLBACK_ENDPOINT_ERROR { mcp.CHATGPT_CALLBACK_ENDPOINT_ERROR } else { code }
+                std.Log.log(.Warn, "mcp.webhooks", "events/subscribe refused", [.Str("event", name), .Str("url", url), .Str("arguments", args), .Int("code", c), .Str("error", message), .Str("error_data", data), .Bool("chatgpt", caller.chatgpt)])
                 fail mcp.RpcError { code: c, message, data }
             },
         }
+        let r = std.json.Value.parse(result) ?? std.json.Value.Null
+        let id = (r.get_view("id") ?? std.json.Value.Null).as_str() ?? ""
+        let cursor_out = mcp.cursor_json((r.get_view("cursor") ?? std.json.Value.Null).as_str())
+        let refresh = (r.get_view("refreshBefore") ?? std.json.Value.Null).as_str() ?? ""
+        let ms = (std.sys.Clock.now() - started) / 1_000_000
+        std.Log.log(.Info, "mcp.webhooks", "events/subscribe granted", [.Str("subscription_id", id), .Str("event", name), .Str("url", url), .Str("arguments", args), .Str("cursor_in", cursor_in), .Str("cursor_out", cursor_out), .Str("refresh_before", refresh), .Bool("refreshed", r.get_view("deliveryStatus").is_some()), .Bool("chatgpt", caller.chatgpt), .Uint("duration_ms", ms)])
+        result
     }
 
     fn unsubscribe(params: std.json.Value, caller: mcp.WebhookCaller) fails { mcp.RpcError } {
@@ -212,6 +225,7 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
         let url = (delivery.get_view("url") ?? std.json.Value.Null).as_str() ?? fail mcp.RpcError.invalid_params("delivery.url is required")
         let id = mcp.webhook_id(owner, url, name, arguments)
         let removed = std.sync.Shared.with_mutex(state) { mut s => s.hooks.remove(id).is_some() }
+        std.Log.log(.Info, "mcp.webhooks", "events/unsubscribe", [.Str("subscription_id", id), .Str("event", name), .Str("url", mcp.url_shown(url)), .Bool("found", removed)])
         if !removed { fail mcp.RpcError { code: mcp.NOT_FOUND, message: "No such subscription", data: "{\"kind\":\"subscription\"}" } }
     }
 
@@ -239,7 +253,7 @@ pub layer mcp.Webhooks.Memory(config: mcp.WebhookConfig): mcp.Webhooks needs { m
 }
 
 /// `events/subscribe`: refreshes the caller's live subscription, or makes a new one.
-priv fn mcp.subscribe_hook(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcp.WebhookCaller) -> str needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
+priv fn mcp.subscribe_hook(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, params: std.json.Value, caller: mcp.WebhookCaller) -> str needs { mcp.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
     {
         let owner = mcp.webhook_owner(config, caller)?
         let sub = mcp.subscription_of(params)?
@@ -520,7 +534,7 @@ priv fn mcp.delivery_status(h: Hook, active: bool) -> str {
 
 /// Proves the endpoint at `url` wants deliveries: POSTs a `verification` envelope signed with
 /// `secret` and expects its challenge echoed. Fails `CallbackEndpointError` otherwise.
-priv fn mcp.handshake(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
+priv fn mcp.handshake(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, url: str, secret: Vec<u8>) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } fails { mcp.RpcError } {
     let host = mcp.url_host(url)
     let now = mcp.wall_ms()
     let allowed = std.sync.Shared.with_mutex(state) { mut s =>
@@ -536,7 +550,7 @@ priv fn mcp.handshake(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
     if !allowed { fail mcp.EventError.ResourceExhausted { limit: "verificationsPerHost", max: config.verifications_per_host }.rpc() }
     let challenge = mcp.random_token(32)
     let body = "{\"type\":\"verification\",\"challenge\":${std.json.encode(challenge)}}"
-    let outcome = mcp.post_webhook(config, url, id, [secret.clone()], "msg_verification_${mcp.random_token(18)}", body)
+    let outcome = mcp.post_webhook(config, url, id, [secret.clone()], "msg_verification_${mcp.random_token(18)}", body, "verification", 1)
     let reason = match outcome {
         .Accepted { body } => {
             let echoed = ((try std.json.Value.parse(body)).ok() ?? std.json.Value.Null).get_view("challenge") ?? std.json.Value.Null
@@ -552,7 +566,20 @@ priv fn mcp.handshake(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
 
 /// POSTs `body` to `url`, signed with `secrets`, without following redirects, and with the
 /// target's address checked at connection time.
-priv fn mcp.post_webhook(config: mcp.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcp.post_webhook(config: mcp.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str, kind: str, attempt: u64) -> PostOutcome needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let started = std.sys.Clock.now()
+    let outcome = mcp.post_webhook_once(config, url, id, secrets, webhook_id, body)
+    let ms = (std.sys.Clock.now() - started) / 1_000_000
+    let (level, result) = match outcome {
+        .Accepted { .. } => (std.log.Level.Info, "accepted"),
+        .Refused { status } => (std.log.Level.Warn, "refused ${status}"),
+        .Failed { reason } => (std.log.Level.Warn, reason.clone()),
+    }
+    std.Log.log(level, "mcp.webhooks", "Webhook POST", [.Str("subscription_id", id), .Str("webhook_id", webhook_id), .Str("kind", kind), .Uint("attempt", attempt), .Str("url", mcp.url_shown(url)), .Str("outcome", result), .Uint("bytes", body.len()), .Uint("duration_ms", ms)])
+    outcome
+}
+
+priv fn mcp.post_webhook_once(config: mcp.WebhookConfig, url: str, id: str, secrets: Vec<Vec<u8>>, webhook_id: str, body: str) -> PostOutcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let timestamp = mcp.wall_ms() / 1_000
     let t = config.delivery_timeout_ms
     let req = http.ClientRequest.post(url).with_text_body(body).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
@@ -600,7 +627,7 @@ priv fn mcp.failure_reason(e: http.ClientError) -> str {
 
 /// Takes the next due piece of work, marking its subscription busy, and ends subscriptions that
 /// expired.
-priv fn mcp.take_job(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>) -> Option<HookJob> needs { std.sys.Clock } {
+priv fn mcp.take_job(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>) -> Option<HookJob> needs { std.Log, std.sys.Clock } {
     let now = std.sys.Clock.now()
     let wall = mcp.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
@@ -621,7 +648,10 @@ priv fn mcp.take_job(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.
                 picked = .Some(k.clone())
             }
         }
-        for k in expired { let _ = s.hooks.remove(k) }
+        for k in expired {
+            std.Log.log(.Info, "mcp.webhooks", "Webhook subscription expired", [.Str("subscription_id", k)])
+            let _ = s.hooks.remove(k)
+        }
         let .Some(id) = picked else { return Option<HookJob>.None }
         let .Some(h) = s.hooks.remove(id) else { return Option<HookJob>.None }
         h.busy = true
@@ -638,7 +668,7 @@ priv fn mcp.take_job(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.
 }
 
 /// Checks a subscription's event type and queues what it found.
-priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str>) needs { mcp.Events, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, name: str, arguments: std.json.Value, principal: str, position: Option<str>) needs { mcp.Events, std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
     let got = try mcp.read_events(mcp.EventRequest { name: name.clone(), arguments: arguments.clone(), cursor: position.clone(), principal: principal.clone() })
     let ended = std.sync.Shared.with_mutex(state) { mut s =>
         let .Some(h) = s.hooks.remove(id) else { return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None }
@@ -653,6 +683,7 @@ priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
                 if r.truncated && !h.chatgpt {
                     h.queue.push(Outgoing { kind: "gap", body: "{\"type\":\"gap\",\"cursor\":${mcp.cursor_json(r.start)}}", webhook_id: "msg_gap_${mcp.random_token(18)}", cursor: r.start.clone() })
                 }
+                if !r.events.is_empty() { std.Log.log(.Info, "mcp.webhooks", "Webhook check found events", [.Str("subscription_id", id), .Uint("events", r.events.len()), .Str("cursor", mcp.cursor_json(r.end)), .Bool("truncated", r.truncated)]) }
                 for o in r.events {
                     let m = mcp.event_message(o, h.event_ids)
                     // ChatGPT takes no control envelopes.
@@ -669,6 +700,7 @@ priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
                     if h.chatgpt { return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.None }
                     return Option<(str, Vec<Vec<u8>>, mcp.RpcError)>.Some((h.url.clone(), [h.secret.clone()], e.rpc()))
                 }
+                std.Log.log(.Warn, "mcp.webhooks", "Webhook check failed, checking again later", [.Str("subscription_id", id), .Str("error", e.rpc().message)])
                 h.next_check = now + h.check_ms * 1_000_000
             },
         }
@@ -678,13 +710,14 @@ priv fn mcp.run_check(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync
     if ended is .Some((url, secrets, e)) {
         let data = if e.data.is_empty() { "" } else { ",\"data\":${e.data}" }
         let body = "{\"type\":\"terminated\",\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}${data}}}"
-        let _ = mcp.post_webhook(config, url, id, secrets, "msg_terminated_${mcp.random_token(18)}", body)
+        std.Log.log(.Info, "mcp.webhooks", "Webhook subscription terminated by its event type", [.Str("subscription_id", id), .Int("code", e.code), .Str("error", e.message)])
+        let _ = mcp.post_webhook(config, url, id, secrets, "msg_terminated_${mcp.random_token(18)}", body, "terminated", 1)
     }
 }
 
 /// POSTs a subscription's next message and records how it went.
-priv fn mcp.run_post(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
-    let outcome = mcp.post_webhook(config, url, id, secrets, message.webhook_id, message.body)
+priv fn mcp.run_post(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.Mutex<HookState>>, id: str, generation: u64, url: str, secrets: Vec<Vec<u8>>, message: Outgoing) needs { std.Log, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    let outcome = mcp.post_webhook(config, url, id, secrets, message.webhook_id, message.body, message.kind, message.attempts + 1)
     let wall = mcp.wall_ms()
     std.sync.Shared.with_mutex(state) { mut s =>
         let .Some(h) = s.hooks.remove(id) else { return }
@@ -725,6 +758,7 @@ priv fn mcp.run_post(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.
                     h.queue[0] = head
                     false
                 } else {
+                    std.Log.log(.Warn, "mcp.webhooks", "Webhook delivery given up", [.Str("subscription_id", id), .Str("webhook_id", head.webhook_id), .Str("kind", head.kind), .Uint("attempts", head.attempts + 1), .Str("failure", reason)])
                     true
                 }
             },
@@ -743,9 +777,16 @@ priv fn mcp.run_post(config: mcp.WebhookConfig, state: std.sync.Shared<std.sync.
         }
         let total = h.recent.len()
         if h.active && total >= config.suspend_min_attempts && failures * 100 >= total * config.suspend_failure_pct {
+            std.Log.log(.Warn, "mcp.webhooks", "Webhook delivery suspended: the endpoint keeps failing", [.Str("subscription_id", id), .Uint("failures", failures), .Uint("posts", total)])
             h.active = false
             h.probe_at = now + config.probe_after_ms * 1_000_000
         }
         s.hooks.insert(id.clone(), h)
     }
+}
+
+/// `url` as logs show it: without its query, which can carry a token.
+pub fn mcp.url_shown(url: str) -> str {
+    let q = (try url.find("?")).ok() ?? return url.clone()
+    "${url[0..q]}?…"
 }
