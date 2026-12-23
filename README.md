@@ -20,8 +20,10 @@ says, with no expected failures:
 | 0.2.0-alpha.12 | The Skills server scenarios (`sep-2640-skills-*`) on both revisions | All pass |
 | 0.2.0-alpha.12 | The client scenarios on both revisions, Skills included, authorization aside | All pass |
 
-The official Python SDK (`mcp` 1.30.0) interoperates both ways: its client against this
-server, and this client against its server. All of this runs
+The official SDKs interoperate both ways, their clients against this server and this client
+against their servers: the Python SDK (`mcp` 1.30.0) on 2025-11-25, and the TypeScript SDK v2
+(`@modelcontextprotocol/client` and `/server` 2.6.0) on both revisions, multi-round input
+included. All of this runs
 inside `blood test`; see [Testing](#testing).
 
 ## A server
@@ -441,13 +443,15 @@ blood check && blood lint
 | `readme_tests.blood` | The examples in this README |
 | `conformance_tests.blood` | The conformance kit in Docker: 2025-11-25, `server-sse-polling`, 2026-07-28, Tasks, Skills |
 | `client_conformance_tests.blood` | The kit's client scenarios, run with `npx` on the host |
+| `ts_sdk_tests.blood` | The TypeScript SDK v2 in Docker, both ways and on both revisions |
 | `python_sdk_tests.blood` | The Python SDK in Docker: its client against the fixtures and a derived service (the SDK checks structured content against the output schema), and this client against its server, elicitation and sampling included |
 
 The Docker-backed tests use
 [blood-testcontainers](https://github.com/jamesward/blood-testcontainers). They run the kit and
 the Python client on the host network, so these clients reach the server at a real `localhost`
 URL. The first run builds the images `blood-mcp-conformance:0.1.16`,
-`blood-mcp-conformance:0.2.0-alpha.12` and `blood-mcp-python-sdk:1.30.0`. Without a Docker
+`blood-mcp-conformance:0.2.0-alpha.12`, `blood-mcp-python-sdk:1.30.0` and
+`blood-mcp-ts-sdk:2.6.0`. Without a Docker
 daemon, these tests return early and pass.
 
 The client scenarios need the client binary. Build it and name it in `MCP_CONFORMANCE_CLIENT`;

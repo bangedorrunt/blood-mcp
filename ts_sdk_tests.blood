@@ -1,0 +1,167 @@
+/// Interop with the official TypeScript SDK v2 (`@modelcontextprotocol/client` and `/server`),
+/// which speaks 2026-07-28: its client against this server, and this client against its
+/// server, on both revisions. Runs in a container on the host network; passes without running
+/// when no Docker daemon answers.
+namespace mcp.conformance
+
+const TS_SDK_VERSION: str = "2.6.0"
+
+priv fn ts_image() -> str { "blood-mcp-ts-sdk:${TS_SDK_VERSION}" }
+
+/// The image holds only the SDK; the scripts go in on the command line.
+priv fn ensure_ts_image() needs { testcontainers.Engine } fails { testcontainers.Error } {
+    if testcontainers.image_exists(ts_image())? { return }
+    let dockerfile = "FROM node:22-slim\nWORKDIR /app\nRUN echo '{\"name\":\"interop\",\"private\":true,\"type\":\"module\"}' > package.json && npm install --no-audit --no-fund @modelcontextprotocol/client@${TS_SDK_VERSION} @modelcontextprotocol/server@${TS_SDK_VERSION} zod@4\n"
+    let _ = testcontainers.build(ts_image(), [testcontainers.File { path: "Dockerfile", text: dockerfile }])?
+}
+
+/// Runs `script` (an ES module) in the SDK image with `args`.
+priv fn ts_spec(script: str, args: Vec<str>, wait: testcontainers.Wait) -> testcontainers.Spec {
+    let cmd: Vec<str> = ["node", "--input-type=module", "-e", script.clone(), "--"]
+    for a in args { cmd.push(a.clone()) }
+    testcontainers.Spec { image: ts_image(), cmd, network: .Host, pull: .Never, wait: wait.clone() }
+}
+
+const TS_CLIENT: str = """
+import { Client, StreamableHTTPClientTransport } from '@modelcontextprotocol/client';
+const [url, mode] = process.argv.slice(1);
+const client = new Client({ name: 'ts-client', version: '1.0.0' }, {
+  capabilities: { elicitation: {}, sampling: {} },
+  versionNegotiation: { mode },
+});
+client.setRequestHandler('elicitation/create', async () => ({ action: 'accept', content: { username: 'Ada', email: 'ada@example.com', name: 'Ada', confirm: true, ok: true } }));
+client.setRequestHandler('sampling/createMessage', async () => ({ role: 'assistant', content: { type: 'text', text: 'hello' }, model: 'm' }));
+const transport = new StreamableHTTPClientTransport(new URL(url));
+await client.connect(transport);
+const out = [];
+out.push(`era $${client.getDiscoverResult() ? 'modern' : 'legacy'}`);
+out.push(`server $${client.getServerVersion().name}`);
+const tools = await client.listTools();
+out.push(`tools $${tools.tools.length}`);
+const t = await client.callTool({ name: 'test_simple_text', arguments: {} });
+out.push(`text $${t.content[0].text}`);
+const e = await client.callTool({ name: mode === 'legacy' ? 'test_elicitation' : 'test_input_required_result_elicitation', arguments: { message: 'Who?' } });
+out.push(`elicit $${e.content[0].text}`);
+const r = await client.readResource({ uri: 'test://static-text' });
+out.push(`resource $${r.contents[0].text}`);
+const p = await client.getPrompt({ name: 'test_prompt_with_arguments', arguments: { arg1: 'a', arg2: 'b' } });
+out.push(`prompt $${p.messages[0].content.text}`);
+const err = await client.callTool({ name: 'test_error_handling', arguments: {} });
+out.push(`error $${err.isError}`);
+console.log(out.join(String.fromCharCode(10)));
+try { await transport.terminateSession(); } catch {}
+await client.close();
+"""
+
+const TS_SERVER: str = """
+import http from 'node:http';
+import { McpServer, createMcpHandler, inputRequired, acceptedContent } from '@modelcontextprotocol/server';
+import * as z from 'zod';
+
+const port = Number(process.argv[1]);
+function makeServer() {
+  const server = new McpServer({ name: 'ts-sdk-server', version: '2.6.0' });
+  server.registerTool('add', { description: 'Adds two numbers', inputSchema: z.object({ a: z.number(), b: z.number() }) },
+    async ({ a, b }) => ({ content: [{ type: 'text', text: String(a + b) }] }));
+  server.registerTool('who', { description: 'Asks the user for a name' }, async (ctx) => {
+    const schema = z.object({ name: z.string() });
+    const got = acceptedContent(ctx.mcpReq.inputResponses, 'who', schema);
+    if (!got) {
+      return inputRequired({ inputRequests: { who: inputRequired.elicit({ message: 'Who are you?', requestedSchema: schema }) } });
+    }
+    return { content: [{ type: 'text', text: `accept: $${got.name}` }] };
+  });
+  server.registerResource('greeting', 'test://greeting', { mimeType: 'text/plain' },
+    async (uri) => ({ contents: [{ uri: uri.href, text: 'hello from typescript' }] }));
+  server.registerPrompt('welcome', { argsSchema: z.object({ name: z.string() }) },
+    ({ name }) => ({ messages: [{ role: 'user', content: { type: 'text', text: `Welcome, $${name}` } }] }));
+  return server;
+}
+const handler = createMcpHandler(makeServer);
+http.createServer(async (req, res) => {
+  const chunks = [];
+  for await (const c of req) chunks.push(c);
+  const headers = new Headers();
+  for (const [k, v] of Object.entries(req.headers)) headers.set(k, Array.isArray(v) ? v.join(', ') : v);
+  const init = { method: req.method, headers };
+  if (req.method !== 'GET' && req.method !== 'HEAD') init.body = Buffer.concat(chunks);
+  const response = await handler.fetch(new Request(`http://$${req.headers.host}$${req.url}`, init));
+  res.writeHead(response.status, Object.fromEntries(response.headers));
+  if (response.body) for await (const chunk of response.body) res.write(chunk);
+  res.end();
+}).listen(port, '127.0.0.1', () => console.log(`listening on $${port}`));
+"""
+
+@timeout(ms: 900000)
+test "interop: the TypeScript SDK client talks to this server on both revisions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        if !testcontainers.available() { return }
+        ensure_ts_image()?
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://localhost:${port}/mcp"
+        let runs = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let modern = testcontainers.with_container(ts_spec(TS_CLIENT, [url.clone(), "auto"], .Started)) { c => (c.wait(120_000)?, c.logs()?) }?
+            let legacy = testcontainers.with_container(ts_spec(TS_CLIENT, [url.clone(), "legacy"], .Started)) { c => (c.wait(120_000)?, c.logs()?) }?
+            (modern, legacy)
+        }
+        let ((mcode, mlogs), (lcode, llogs)) = runs
+        if mcode != 0 { let _ = dbg(mlogs.stderr.clone()) }
+        if lcode != 0 { let _ = dbg(llogs.stderr.clone()) }
+        assert mcode == 0
+        assert lcode == 0
+        let common = "server blood-mcp-conformance\ntools 35\ntext This is a simple text response for testing.\n"
+        let tail = "resource This is the content of the static text resource.\nprompt Arguments received: arg1=a, arg2=b\nerror true\n"
+        assert mlogs.stdout == "era modern\n${common}elicit Hello, Ada!\n${tail}"
+        assert llogs.stdout == "era legacy\n${common}elicit User response: action=accept, content={\"username\":\"Ada\",\"email\":\"ada@example.com\",\"name\":\"Ada\",\"confirm\":true,\"ok\":true}\n${tail}"
+    }
+}
+
+/// What this client sees of the TypeScript server, one line per step.
+priv fn ts_session(url: str, preferred: str) -> Vec<str> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: url.clone(), preferred: preferred.clone(), capabilities: "{\"elicitation\":{}}" })?
+    defer c.close()
+    let out: Vec<str> = ["version ${c.version}"]
+    let names = c.list_tools()?.map { t => t.name.clone() }
+    out.push("tools ${std.text.join(names, ",")}")
+    out.push("add ${mcp.content_text(c.call_tool("add", std.json.Value.parse("{\"a\":2,\"b\":3}") ?? std.json.Value.Null)?)}")
+    if c.is_modern() { out.push("who ${mcp.content_text(c.call_tool("who", std.json.Value.Null)?)}") }
+    let res = c.read_resource("test://greeting")?
+    out.push("resource ${res.get_cloned(0).map { move r => r.text ?? "" } ?? ""}")
+    let args: Map<str, str> = Map.new()
+    args.insert("name", "Ada")
+    let prompt = c.get_prompt("welcome", args)?
+    out.push("prompt ${std.json.encode(prompt.messages.get_cloned(0).map { move m => m.content } ?? mcp.text(""))}")
+    out
+}
+
+@timeout(ms: 900000)
+test "interop: this client drives the TypeScript SDK's server on both revisions" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        ensure_ts_image()?
+        let probe = mcp.listen_local(0)?
+        let port = std.sys.Net.local_port(probe) ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port > 0
+        let url = "http://127.0.0.1:${port}/mcp"
+        let seen = testcontainers.with_container(ts_spec(TS_SERVER, ["${port}"], .Log { text: "listening on" })) { _ =>
+            provide { mcp.client_tests.Answers, http.TlsNone, http.DnsLookup } {
+                try { (ts_session(url, mcp.MODERN_VERSION)?, ts_session(url, "2025-11-25")?) }
+            }
+        }?
+        let (modern, legacy) = match seen {
+            .Ok(r) => r.clone(),
+            .Err(e) => {
+                let _ = dbg(std.text.show(e))
+                return assert false
+            },
+        }
+        let _ = dbg((modern.clone(), legacy.clone()))
+        assert modern == ["version 2026-07-28", "tools add,who", "add 5", "who accept: Ada", "resource hello from typescript", "prompt {\"type\":\"text\",\"text\":\"Welcome, Ada\"}"]
+        assert legacy == ["version 2025-11-25", "tools add,who", "add 5", "resource hello from typescript", "prompt {\"type\":\"text\",\"text\":\"Welcome, Ada\"}"]
+    }
+}
