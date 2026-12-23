@@ -109,3 +109,101 @@ test "interop: the Python SDK client validates a derived tool's structured outpu
         assert logs.stdout == "forecast output schema True\nstructured {\"city\": \"Oslo\", \"high\": 20, \"note\": null, \"unit\": \"Celsius\"}\nerror True no forecast under water\nsum 6\n"
     }
 }
+
+const PYTHON_SERVER: str = """
+import sys
+from pydantic import BaseModel
+from mcp.server.fastmcp import FastMCP, Context
+from mcp.types import SamplingMessage, TextContent
+
+server = FastMCP("python-sdk-server", host="127.0.0.1", port=int(sys.argv[1]))
+
+class Name(BaseModel):
+    name: str
+
+@server.tool()
+def add(a: int, b: int) -> int:
+    "Adds two numbers"
+    return a + b
+
+@server.tool()
+async def who(ctx: Context) -> str:
+    "Asks the user for a name"
+    r = await ctx.elicit("Who are you?", schema=Name)
+    return f"{r.action}: {r.data.name if r.action == 'accept' else ''}"
+
+@server.tool()
+async def muse(ctx: Context) -> str:
+    "Asks the client's model"
+    r = await ctx.session.create_message(messages=[SamplingMessage(role="user", content=TextContent(type="text", text="hi"))], max_tokens=10)
+    return f"model said {r.content.text}"
+
+@server.resource("test://greeting")
+def greeting() -> str:
+    return "hello from python"
+
+@server.prompt()
+def welcome(name: str) -> str:
+    return f"Welcome, {name}"
+
+server.run(transport="streamable-http")
+"""
+
+/// What the client sees of the Python server, one line per step.
+priv fn python_session(url: str) -> Vec<str> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: url.clone(), capabilities: "{\"elicitation\":{},\"sampling\":{}}" })?
+    defer c.close()
+    let out: Vec<str> = ["version ${c.version}"]
+    let names = c.list_tools()?.map { t => t.name.clone() }
+    out.push("tools ${std.text.join(names, ",")}")
+    out.push("add ${mcp.content_text(c.call_tool("add", std.json.Value.parse("{\"a\":2,\"b\":3}") ?? std.json.Value.Null)?)}")
+    out.push("who ${mcp.content_text(c.call_tool("who", std.json.Value.Null)?)}")
+    out.push("muse ${mcp.content_text(c.call_tool("muse", std.json.Value.Null)?)}")
+    let res = c.read_resource("test://greeting")?
+    out.push("resource ${res.get_cloned(0).map { move r => r.text ?? "" } ?? ""}")
+    let args: Map<str, str> = Map.new()
+    args.insert("name", "Ada")
+    let prompt = c.get_prompt("welcome", args)?
+    out.push("prompt ${std.json.encode(prompt.messages.get_cloned(0).map { move m => m.content } ?? mcp.text(""))}")
+    out
+}
+
+@timeout(ms: 900000)
+test "interop: this client drives the Python SDK's server" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live } {
+        if !testcontainers.available() { return }
+        ensure_python_image()?
+        // A free port for the server, released for it to take.
+        let probe = mcp.listen_local(0)?
+        let port = std.sys.Net.local_port(probe) ?? 0
+        std.sys.Net.close_quiet(move probe)
+        assert port > 0
+        let spec = testcontainers.Spec {
+            image: python_image(),
+            cmd: ["python", "-c", PYTHON_SERVER, "${port}"],
+            network: .Host,
+            pull: .Never,
+            wait: .Log { text: "Uvicorn running" },
+        }
+        let seen = testcontainers.with_container(spec) { _ =>
+            provide { mcp.client_tests.Answers, http.TlsNone, http.DnsLookup } { try python_session("http://127.0.0.1:${port}/mcp") }
+        }?
+        let lines = match seen {
+            .Ok(l) => l.clone(),
+            .Err(e) => {
+                let _ = dbg(std.text.show(e))
+                return assert false
+            },
+        }
+        let _ = dbg(lines.clone())
+        assert lines == [
+            "version 2025-11-25",
+            "tools add,who,muse",
+            "add 5",
+            "who accept: Ada",
+            "muse model said hello",
+            "resource hello from python",
+            "prompt {\"type\":\"text\",\"text\":\"Welcome, Ada\"}",
+        ]
+    }
+}
