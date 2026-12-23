@@ -29,17 +29,66 @@ pub fn mcp.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { st
 /// Serves MCP over Streamable HTTP on `listener` until the enclosing task scope is cancelled,
 /// with `config.workers` connections at a time.
 pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.os.Fd) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    provide { mcp.TokenVerifier.None } { mcp.serve_listener(server, config, .None, listener) }
+    provide { mcp.TokenVerifier.None, mcp.HttpRoutes.None } { mcp.serve_listener(server, config, .None, listener) }
+}
+
+/// A request to the HTTP server, as `mcp.HttpRoutes` sees it.
+pub struct mcp.HttpExchange {
+    /// `GET`, `POST`, ...
+    pub method: str
+    pub path: str
+    /// What follows `?` in the target, or `""`.
+    pub query: str
+    /// Every header, its name in lower case.
+    pub headers: Vec<(str, str)>
+    pub body: str
+}
+
+/// The value of header `name` (lower case), or `""`.
+pub fn mcp.HttpExchange.header(e: mcp.HttpExchange, name: str) -> str {
+    for (n, v) in e.headers {
+        if n == name { return v.clone() }
+    }
+    ""
+}
+
+/// An answer to a request on another path than the MCP endpoint.
+pub struct mcp.HttpReply {
+    pub status: u16 = 200
+    pub content_type: str = "application/json"
+    pub body: str = ""
+    /// More header lines, each ending in `\r\n`.
+    pub headers: str = ""
+}
+
+/// The rest of a site the MCP server is part of: other paths, and a look at every request.
+pub shareable service mcp.HttpRoutes {
+    /// Sees each request as it arrives, before it's answered: for logging.
+    fn observe(req: mcp.HttpExchange);
+    /// Answers a request to a path other than the MCP endpoint's, or `None` for a `404`.
+    fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply>;
+}
+
+/// Only the MCP endpoint.
+pub layer mcp.HttpRoutes.None: mcp.HttpRoutes {
+    fn observe(_req: mcp.HttpExchange) {}
+    fn route(_req: mcp.HttpExchange) -> Option<mcp.HttpReply> { .None }
+}
+
+/// `serve_http` (or with `auth`, `serve_http_auth`) for a server with other routes too: a
+/// request to another path than `config.path` goes to `mcp.HttpRoutes.route`.
+pub fn mcp.serve_http_with(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    mcp.serve_listener(server, config, auth, listener)
 }
 
 /// `serve_http` for a server that checks tokens: every request needs a bearer token the
 /// `mcp.TokenVerifier` accepts, issued for `auth.resource` and holding `auth.required_scopes`.
 /// The Protected Resource Metadata is served at its well-known paths.
 pub fn mcp.serve_http_auth(server: mcp.Server, config: mcp.HttpConfig, auth: mcp.AuthConfig, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
-    mcp.serve_listener(server, config, .Some(auth.clone()), listener)
+    provide { mcp.HttpRoutes.None } { mcp.serve_listener(server, config, .Some(auth.clone()), listener) }
 }
 
-priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: std.os.Fd) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     std.sys.Net.set_nonblocking(listener, true) ?? ()
     let raw = listener.borrow().raw_fd()
     // Webhook deliveries run on workers of their own beside the connections.
@@ -53,6 +102,7 @@ priv fn mcp.serve_listener(server: mcp.Server, config: mcp.HttpConfig, auth: Opt
 priv struct HttpRequest {
     method: http.Method
     path: str
+    query: str
     host: str
     origin: str
     accept: str
@@ -66,7 +116,7 @@ priv struct HttpRequest {
     headers: Vec<(str, str)>
 }
 
-priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, listener: i32) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     loop {
         if std.tasks.scope_cancelled() { return }
         let lfd = std.os.from_raw(listener)
@@ -100,7 +150,7 @@ priv fn mcp.wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll
 }
 
 /// Serves the requests on connection `fd` until it closes, goes idle or asks to close.
-priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32) needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32) needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let buf = std.bytes.Bytes.new()
     loop {
         let .Some(req) = mcp.read_request(config, fd, mut buf) else { return }
@@ -136,6 +186,7 @@ priv fn mcp.read_request(config: mcp.HttpConfig, fd: i32, mut buf: std.bytes.Byt
     let req = HttpRequest {
         method: head.method,
         path: target[0..q].clone(),
+        query: if q < target.len() { target[q + 1..target.len()].clone() } else { "" },
         host: mcp.header_text(rx, head, "host"),
         origin: mcp.header_text(rx, head, "origin"),
         accept: mcp.header_text(rx, head, "accept"),
@@ -211,13 +262,18 @@ priv fn mcp.header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
 }
 
 /// Answers `req`. Answers whether the connection may serve another request.
-priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, mcp.TokenVerifier, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp.AuthConfig>, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, mcp.TokenVerifier, mcp.HttpRoutes, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let exchange = mcp.HttpExchange { method: mcp.method_name(req.method), path: req.path.clone(), query: req.query.clone(), headers: req.headers.clone(), body: req.body.clone() }
+    mcp.HttpRoutes.observe(exchange)
     if auth is .Some(a) && req.method is .Get && is_metadata_path(a, req.path) {
         mcp.write_response(fd, 200, "application/json", mcp.resource_metadata(a), "Access-Control-Allow-Origin: *\r\n")
         return req.keep_alive
     }
     if req.path != config.path {
-        mcp.write_plain(fd, 404, "not found", "")
+        match mcp.HttpRoutes.route(exchange) {
+            .Some(r) => mcp.write_response(fd, r.status, r.content_type, r.body, r.headers),
+            .None => mcp.write_plain(fd, 404, "not found", ""),
+        }
         return req.keep_alive
     }
     if !mcp.host_allowed(config, mcp.host_of_authority(req.host)) {
@@ -503,4 +559,20 @@ priv fn mcp.write_plain(fd: i32, status: u16, text: str, headers: str) needs { s
 /// An HTTP error whose body is a JSON-RPC error response without an id.
 priv fn mcp.write_rpc_error(fd: i32, status: u16, e: mcp.RpcError, headers: str) needs { std.sys.Net } {
     mcp.write_response(fd, status, "application/json", mcp.error_response("null", e), headers)
+}
+
+/// The method's name on the wire.
+priv fn mcp.method_name(m: http.Method) -> str {
+    match m {
+        .Get => "GET",
+        .Post => "POST",
+        .Put => "PUT",
+        .Delete => "DELETE",
+        .Head => "HEAD",
+        .Options => "OPTIONS",
+        .Patch => "PATCH",
+        .Trace => "TRACE",
+        .Connect => "CONNECT",
+        .Query => "QUERY",
+    }
 }

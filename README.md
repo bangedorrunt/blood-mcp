@@ -183,6 +183,11 @@ On 2026-07-28:
 `listen_local` binds `127.0.0.1` only. A request whose `Host` or `Origin` names a host not in
 `allowed_hosts` gets `403`, which protects a local server from DNS rebinding.
 
+A server that's part of a larger site serves with `mcp.serve_http_with(server, config, auth,
+listener)` and an `mcp.HttpRoutes` layer: `route` answers each request to another path than
+`config.path` (`None` is a `404`), and `observe` sees every request as it arrives, for
+logging. `config.path` may be `"/"`.
+
 ## While a request runs
 
 Each handler gets an `mcp.Ctx`. Pass it on to send messages on the request's stream. The layer

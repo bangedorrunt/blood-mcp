@@ -193,3 +193,32 @@ test "http: on 2026-07-28 closing the connection cancels the request" {
         assert waited_ms < 5_000
     }
 }
+
+priv layer HealthRoutes: mcp.HttpRoutes {
+    fn observe(_req: mcp.HttpExchange) {}
+    fn route(req: mcp.HttpExchange) -> Option<mcp.HttpReply> {
+        if req.method == "GET" && req.path == "/health" { return .Some(mcp.HttpReply { body: "{\"status\":\"ok\",\"q\":${std.json.encode(req.query)},\"ua\":${std.json.encode(req.header("user-agent"))}}" }) }
+        .None
+    }
+}
+
+test "http: other paths go to the program's routes, and the MCP endpoint can be the root" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures, mcp.Webhooks.None, mcp.TokenVerifier.None, HealthRoutes } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (health, missing, root) = scope {
+            let server = fork { mcp.serve_http_with(mcp.conformance.server(), mcp.HttpConfig { path: "/", workers: 2 }, .None, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let h = exchange(port, "GET /health?x=1 HTTP/1.1\r\nHost: localhost\r\nUser-Agent: probe/1\r\nConnection: close\r\n\r\n")
+            let m = exchange(port, "GET /.env HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            let r = exchange(port, "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
+            (h, m, r)
+        }
+        assert health.status == 200
+        assert health.body == "{\"status\":\"ok\",\"q\":\"x=1\",\"ua\":\"probe/1\"}"
+        assert missing.status == 404
+        assert root.status == 200
+        assert root.body.contains("\"protocolVersion\":\"2025-11-25\"")
+    }
+}
