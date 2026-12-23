@@ -234,7 +234,7 @@ test "interop: the TypeScript SDK's skills client verifies this server's skills 
         if lcode != 0 { let _ = dbg(llogs.stderr.clone()) }
         assert mcode == 0
         assert lcode == 0
-        let expected = "supported true directoryRead true\nskills local-greeting,release-notes invalid 0\nread skill://local-greeting/SKILL.md 205 verified true\nread skill://local-greeting/references/tone.md 63 verified true\nread skill://blood-mcp/release-notes/SKILL.md 159 verified true\nread skill://blood-mcp/release-notes/scripts/collect.sh 70 verified true\nget MIT\ndir skill://local-greeting/SKILL.md text/markdown, skill://local-greeting/references inode/directory\n"
+        let expected = "supported true directoryRead true\nskills release-notes,local-greeting invalid 0\nread skill://blood-mcp/release-notes/SKILL.md 159 verified true\nread skill://blood-mcp/release-notes/scripts/collect.sh 70 verified true\nread skill://local-greeting/SKILL.md 205 verified true\nread skill://local-greeting/references/tone.md 63 verified true\nget MIT\ndir skill://local-greeting/SKILL.md text/markdown, skill://local-greeting/references inode/directory\n"
         assert mlogs.stdout == expected
         assert llogs.stdout == expected
     }

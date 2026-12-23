@@ -170,7 +170,7 @@ test "client: lists, loads and verifies the server's skills on both revisions" {
         let .Ok((modern, legacy)) = r else { return assert false }
         let expected: Vec<str> = [
             "directoryRead true",
-            "skills local-greeting,release-notes",
+            "skills release-notes,local-greeting",
             "loaded true",
             "tone true",
             "unlisted true",

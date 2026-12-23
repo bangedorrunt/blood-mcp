@@ -436,6 +436,50 @@ Set `ClientConfig.oauth` and the client authorizes when a server answers `401`:
   twice per request.
 - `client_credentials: true` uses that grant instead, for a client acting on its own behalf.
 
+## Skills, views and other files
+
+Keep skills, app views and other assets as ordinary files beside the server, and read them
+at startup. `mcp.read_assets` reads every file under each directory into a
+`Vec<mcp.AssetFile>` (a path starting with the directory, and the bytes).
+`mcp.skills_of` builds the skills under one directory, and `mcp.asset_text` reads a file
+by path:
+
+```blood
+let files = mcp.read_assets(["skills", "apps"])?
+let skills = mcp.skills_of(files, "skills", "skill://")?
+let view = mcp.app_contents("ui://weather/view.html", mcp.asset_text(files, "apps/weather/view.html") ?? "", mcp.AppResourceMeta {})
+```
+
+`mcp.load_skills("skills", "skill://")` does the first two steps for skills alone.
+
+### Embedding them in the program
+
+A program shipped as a single binary, such as a stdio CLI, can embed the files instead.
+Blood can't read files while compiling yet, so `mcp.embed.main` writes them into a `.blood`
+file to check in:
+
+```sh
+blood run mcp.embed.main -- --namespace myapp.assets -o assets.blood skills apps
+```
+
+`myapp.assets.files()` then returns the same `Vec<mcp.AssetFile>` that `mcp.read_assets`
+would, so only the first line changes:
+
+```blood
+let files = myapp.assets.files()
+```
+
+Text files are embedded as strings and other files as bytes. Each byte of a binary file is
+a literal in the source, so large files slow compiling; `mcp.embed.main` warns about files
+over 1 MiB. So an edited file can't ship without regenerating, add a test that
+`mcp.embed.check` passes:
+
+```blood
+assert mcp.embed.check(["skills", "apps"], "myapp.assets", "assets.blood")?
+```
+
+This package embeds its own conformance fixtures this way, from `fixtures/`.
+
 ## A client
 
 `mcp.Client.connect` negotiates 2026-07-28 with `server/discover`, and falls back to
@@ -551,7 +595,7 @@ blood check && blood lint
 | `dispatch_tests.blood` | Parsing, every method, errors, logging levels, progress, a server-to-client request round trip |
 | `modern_tests.blood` | 2026-07-28: era detection, `_meta`, discovery, caching hints, multi-round input, signed state, headers, `subscriptions/listen`, tasks |
 | `derive_tools_tests.blood` | `@derive(mcp.ToolService)`: schemas, argument decoding, results, failures, `mcp.Ctx` |
-| `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `load_skills` |
+| `skills_tests.blood` | Frontmatter parsing, skill checks, digests, directory reads, `read_assets`, `load_skills`, embedding (`assets.blood` is current) |
 | `auth_tests.blood` | Server authorization: the metadata document, challenges, scopes, audiences, sessions bound to their principal |
 | `http_transport_tests.blood` | Status codes and headers over a real socket, and cancelling by closing the connection |
 | `stdio_transport_tests.blood` | stdio, including a sampling round trip |

@@ -120,3 +120,36 @@ test "skills: load_skills serves each directory holding a SKILL.md, nested ones 
         assert skills[1].files.len() == 1
     }
 }
+
+test "embed: assets.blood matches fixtures/ (regenerate with mcp.embed.main)" {
+    // blood run mcp.embed.main -- --namespace mcp.assets -o assets.blood fixtures/skills fixtures/apps
+    provide { std.sys.Host } {
+        assert mcp.embed.check(["fixtures/skills", "fixtures/apps"], "mcp.assets", "assets.blood")?
+    }
+}
+
+test "embed: embedded skills are the same skills as loaded from disk" {
+    provide { std.sys.Host } {
+        let embedded = mcp.skills_of(mcp.assets.files(), "fixtures/skills", "skill://")?
+        let loaded = mcp.load_skills("fixtures/skills", "skill://")?
+        assert embedded.len() == 2
+        assert embedded.len() == loaded.len()
+        for i in 0..embedded.len() {
+            assert mcp.skill_entry(embedded[i]) == mcp.skill_entry(loaded[i])
+        }
+    }
+}
+
+test "embed: literals escape what Blood strings interpolate or end on" {
+    assert mcp.embed.literal("a\"b\\c$$d\n\u{1}") == "\"a\\\"b\\\\c$$$$d\\n\\u{01}\""
+    let files: Vec<mcp.AssetFile> = [
+        mcp.AssetFile { path: "x/a.txt", content: std.bytes.of_str("hi") },
+        mcp.AssetFile { path: "x/logo.png", content: std.slice.to_vec([0x89u8, 0xff]) },
+    ]
+    let src = mcp.embed.source(files, "demo")
+    assert src.contains("mcp.AssetFile { path: \"x/a.txt\", content: std.bytes.of_str(\"hi\") }")
+    assert !src.contains("pub const")
+    assert src.contains("content: std.slice.to_vec([0x89, 0xffu8])")
+    assert mcp.asset_text(files, "x/a.txt") == .Some("hi")
+    assert mcp.asset_text(files, "x/logo.png").is_none()
+}

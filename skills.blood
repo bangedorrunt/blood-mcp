@@ -87,44 +87,13 @@ pub fn mcp.skill(root: str, files: Vec<mcp.SkillFile>) -> mcp.Skill fails { mcp.
     mcp.Skill { root: root.clone(), frontmatter, name, description, files: files.clone() }
 }
 
-/// Loads every skill under directory `dir`: each directory holding a `SKILL.md` is a skill,
-/// served at `prefix` plus its path from `dir` (`prefix` is usually `"skill://"`). A skill's
-/// files are everything beneath it, nested skills included. Hidden files are left out.
+/// Loads every skill under directory `dir` from disk: each directory holding a `SKILL.md` is a
+/// skill, served at `prefix` plus its path from `dir` (`prefix` is usually `"skill://"`). A
+/// skill's files are everything beneath it, nested skills included. Hidden files are left out.
+/// The same as `mcp.skills_of(mcp.read_assets([dir])?, dir, prefix)`.
 pub fn mcp.load_skills(dir: str, prefix: str) -> Vec<mcp.Skill> needs { std.sys.Fs } fails { mcp.SkillError, std.sys.IoError } {
-    let skill_dirs: Vec<str> = []
-    mcp.find_skill_dirs(dir, "", mut skill_dirs, 0)?
-    let out: Vec<mcp.Skill> = []
-    for rel in skill_dirs {
-        let files: Vec<mcp.SkillFile> = []
-        mcp.collect_skill_files("${dir}/${rel}", "", mut files, 0)?
-        out.push(mcp.skill("${prefix}${rel}", files)?)
-    }
-    out
-}
-
-priv fn mcp.find_skill_dirs(base: str, rel: str, mut out: Vec<str>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth > 16 { return }
-    let here = if rel.is_empty() { base.clone() } else { "${base}/${rel}" }
-    for e in std.sys.Fs.list(here)? {
-        if e.hidden || e.name.starts_with(".") || !(e.kind is .Dir) { continue }
-        let child = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
-        if std.sys.Fs.exists("${base}/${child}/SKILL.md")? { out.push(child.clone()) }
-        mcp.find_skill_dirs(base, child, mut out, depth + 1)?
-    }
-}
-
-priv fn mcp.collect_skill_files(dir: str, rel: str, mut out: Vec<mcp.SkillFile>, depth: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
-    if depth > 16 { return }
-    let here = if rel.is_empty() { dir.clone() } else { "${dir}/${rel}" }
-    for e in std.sys.Fs.list(here)? {
-        if e.hidden || e.name.starts_with(".") { continue }
-        let path = if rel.is_empty() { e.name.clone() } else { "${rel}/${e.name}" }
-        if e.kind is .Dir {
-            mcp.collect_skill_files(dir, path, mut out, depth + 1)?
-        } else if e.kind is .File {
-            out.push(mcp.SkillFile { path: path.clone(), content: std.sys.Fs.read("${dir}/${path}")? })
-        }
-    }
+    let trimmed = if dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir.clone() }
+    mcp.skills_of(mcp.read_assets([trimmed.clone()])?, trimmed, prefix)?
 }
 
 /// A skill name per the Agent Skills specification: 1 to 64 lowercase letters, digits and

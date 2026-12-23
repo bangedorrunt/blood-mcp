@@ -39,7 +39,7 @@ pub layer mcp.apps_tests.Views: mcp.Resources {
     fn templates() -> Vec<mcp.ResourceTemplate> { [] }
     fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
         if uri != VIEW { fail mcp.RpcError.resource_not_found(uri) }
-        [mcp.app_contents(VIEW, "<!doctype html><title>Weather</title>", view_meta())]
+        [mcp.app_contents(VIEW, mcp.asset_text(mcp.assets.files(), "fixtures/apps/weather/view.html") ?? "", view_meta())]
     }
 }
 

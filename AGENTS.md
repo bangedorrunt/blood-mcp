@@ -14,6 +14,7 @@ a change there is pushed, run `blood pkg update testcontainers` here.
 - Deviations for real clients live in opt-in quirk settings keyed on what identifies the client, each documented in the README and tested.
 - Invalid input from a peer is refused one item at a time, not coerced.
 - Every README code example has a matching test in `readme_tests.blood`.
+- The conformance skills and app view live in `fixtures/`; `assets.blood` is generated from them. After changing a fixture, run `blood run mcp.embed.main -- --namespace mcp.assets -o assets.blood fixtures/skills fixtures/apps`.
 
 ## Testing
 

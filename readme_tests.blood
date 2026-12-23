@@ -304,3 +304,27 @@ test "readme: a JWT verifier takes its keys from a key set" {
     assert config.leeway_s == 30
     assert !config.algs.contains(.HS256)
 }
+
+test "readme: skills and views are read from disk" {
+    provide { std.sys.Host } {
+        let files = mcp.read_assets(["fixtures/skills", "fixtures/apps"])?
+        let skills = mcp.skills_of(files, "fixtures/skills", "skill://")?
+        let view = mcp.app_contents("ui://weather/view.html", mcp.asset_text(files, "fixtures/apps/weather/view.html") ?? "", mcp.AppResourceMeta {})
+        assert skills.len() == 2
+        assert view.text == .Some("<!doctype html><title>Weather</title>")
+        assert mcp.load_skills("fixtures/skills", "skill://")?.len() == 2
+    }
+}
+
+test "readme: embedded files are the files read from disk" {
+    provide { std.sys.Host } {
+        let files = mcp.assets.files()
+        let disk = mcp.read_assets(["fixtures/skills", "fixtures/apps"])?
+        assert files.len() == disk.len()
+        for i in 0..files.len() {
+            assert files[i].path == disk[i].path
+            assert files[i].content == disk[i].content
+        }
+        assert mcp.embed.check(["fixtures/skills", "fixtures/apps"], "mcp.assets", "assets.blood")?
+    }
+}
