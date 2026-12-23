@@ -94,6 +94,14 @@ pub fn mcp.CallToolResult.text(s: str) -> mcp.CallToolResult {
     mcp.CallToolResult { content: [mcp.text(s)] }
 }
 
+/// The text of a result's first text content, or `""`.
+pub fn mcp.content_text(r: mcp.CallToolResult) -> str {
+    for c in r.content {
+        if c is .Text { text } { return text.clone() }
+    }
+    ""
+}
+
 /// A resource as `resources/list` describes it.
 @derive(std.Json)
 pub struct mcp.Resource {

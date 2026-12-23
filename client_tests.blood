@@ -1,0 +1,135 @@
+namespace mcp.client_tests
+
+/// Answers like a user who accepts every form with its defaults, a model that says hello, and
+/// a client with one root.
+pub layer mcp.client_tests.Answers: mcp.InputHandler {
+    fn answer(method: str, params: std.json.Value) -> std.json.Value fails { mcp.RpcError } {
+        let text = match method {
+            "elicitation/create" => {
+                let props = (params.get_view("requestedSchema") ?? std.json.Value.Null).get("properties") ?? std.json.Value.Null
+                let fields: Vec<str> = []
+                if props is std.json.Value.Object { keys, values } {
+                    for i in 0..keys.len() {
+                        let key = keys.get(i)
+                        let prop = values.get(i)
+                        let kind = (prop.get_view("type") ?? std.json.Value.Null).as_str() ?? ""
+                        let value = match prop.get_view("default") {
+                            .Some(d) => d.encode(),
+                            .None => if kind == "boolean" { "true" } else if kind == "integer" || kind == "number" { "1" } else { "\"Ada\"" },
+                        }
+                        fields.push("${std.json.encode(key)}:${value}")
+                    }
+                }
+                "{\"action\":\"accept\",\"content\":{${std.text.join(fields, ",")}}}"
+            },
+            "sampling/createMessage" => "{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"hello\"},\"model\":\"test\"}",
+            "roots/list" => "{\"roots\":[{\"uri\":\"file:///work\"}]}",
+            _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: method.clone() },
+        }
+        std.json.Value.parse(text) ?? std.json.Value.Null
+    }
+}
+
+const ALL_INPUT: str = "{\"elicitation\":{},\"sampling\":{},\"roots\":{}}"
+
+/// A client session against `port`: what it negotiated and saw.
+priv struct Seen {
+    version: str
+    session: bool
+    tools: u64
+    text: str
+    elicited: str
+    sampled: str
+    roots: str
+    resource: str
+    prompt: str
+    completion: str
+    error_code: i64
+}
+
+priv fn session(port: u16, preferred: str) -> Seen needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client.connect(mcp.ClientConfig { url: "http://127.0.0.1:${port}/mcp", preferred: preferred.clone(), capabilities: ALL_INPUT })?
+    defer c.close()
+    let tools = c.list_tools()?
+    let text = c.call_tool("test_simple_text", std.json.Value.Null)?
+    let elicit_name = if c.is_modern() { "test_input_required_result_elicitation" } else { "test_elicitation" }
+    let elicit_args = if c.is_modern() { "{}" } else { "{\"message\":\"Who?\"}" }
+    let elicited = c.call_tool(elicit_name, std.json.Value.parse(elicit_args) ?? std.json.Value.Null)?
+    let sample_name = if c.is_modern() { "test_input_required_result_multiple_inputs" } else { "test_sampling" }
+    let sampled = c.call_tool(sample_name, std.json.Value.parse("{\"prompt\":\"hi\"}") ?? std.json.Value.Null)?
+    let roots = if c.is_modern() {
+        mcp.content_text(c.call_tool("test_input_required_result_multi_round", std.json.Value.Null)?)
+    } else { "" }
+    let contents = c.read_resource("test://template/7/data")?
+    let args: Map<str, str> = Map.new()
+    args.insert("arg1", "a")
+    args.insert("arg2", "b")
+    let prompt = c.get_prompt("test_prompt_with_arguments", args)?
+    let completion = c.complete("ref/prompt", "test_prompt_with_arguments", "arg1", "pa")?
+    let missing = try c.call_tool("nope", std.json.Value.Null)
+    let code = match missing {
+        .Ok(_) => 0,
+        .Err(mcp.ClientError.Rpc { code, .. }) => code,
+        .Err(_) => 1,
+    }
+    Seen {
+        version: c.version.clone(),
+        session: !c.session.is_empty(),
+        tools: tools.len(),
+        text: mcp.content_text(text),
+        elicited: mcp.content_text(elicited),
+        sampled: mcp.content_text(sampled),
+        roots,
+        resource: (contents.get_cloned(0) ?? mcp.ResourceContents { uri: "" }).text ?? "",
+        prompt: std.json.encode(prompt.messages[0].content),
+        completion: std.text.join(completion.values, ","),
+        error_code: code,
+    }
+}
+
+test "client: negotiates 2026-07-28 with this server and drives MRTR" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let r = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 8 }, listener) }
+            let r = provide { mcp.client_tests.Answers, http.TlsNone, http.DnsLookup } { try session(port, mcp.MODERN_VERSION) }
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        let .Ok(seen) = r else { return assert false }
+        assert seen.version == "2026-07-28"
+        assert !seen.session
+        assert seen.tools == 28
+        assert seen.text == "This is a simple text response for testing."
+        assert seen.elicited == "Hello, Ada!"
+        assert seen.sampled == "hello Ada (roots: file:///work)"
+        assert seen.roots == "Favourite colour: Ada"
+        assert seen.resource == "{\"id\":\"7\",\"templateTest\":true,\"data\":\"Data for ID: 7\"}"
+        assert seen.prompt == "{\"type\":\"text\",\"text\":\"Arguments received: arg1=a, arg2=b\"}"
+        assert seen.completion == "paris,park,party"
+        assert seen.error_code == -32602
+    }
+}
+
+test "client: pinned to 2025-11-25 it initializes and answers requests on the stream" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let r = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 8 }, listener) }
+            let r = provide { mcp.client_tests.Answers, http.TlsNone, http.DnsLookup } { try session(port, "2025-11-25") }
+            std.tasks.Task.cancel(move server)
+            r
+        }
+        let .Ok(seen) = r else { return assert false }
+        assert seen.version == "2025-11-25"
+        assert seen.session
+        assert seen.tools == 28
+        assert seen.elicited == "User response: action=accept, content={\"username\":\"Ada\",\"email\":\"Ada\"}"
+        assert seen.sampled == "LLM response: hello"
+        assert seen.error_code == -32602
+    }
+}

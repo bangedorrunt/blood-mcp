@@ -1,0 +1,613 @@
+/// An MCP client over Streamable HTTP, speaking 2026-07-28 or 2025-11-25.
+///
+/// `mcp.Client.connect` negotiates: unless the config pins 2025-11-25, it asks
+/// `server/discover`, stays stateless against a server that speaks 2026-07-28, and falls back to
+/// the `initialize` handshake and a session otherwise. Input a server asks for (elicitation,
+/// sampling, roots) goes to the program's `mcp.InputHandler` layer, on either revision: through
+/// MRTR retries on 2026-07-28, and as answers to requests on the call's SSE stream on 2025-11-25.
+namespace mcp
+
+/// Why a client call failed.
+@derive(std.Show)
+pub enum mcp.ClientError {
+    /// The server couldn't be reached, or the connection broke.
+    Transport { detail: str }
+    /// The server answered with a JSON-RPC error.
+    Rpc { code: i64, message: str, data: str }
+    /// The server's answer didn't make sense.
+    Protocol { detail: str }
+}
+
+/// Answers the input a server asks for.
+pub service mcp.InputHandler {
+    /// The result for request `method` (`elicitation/create`, `sampling/createMessage` or
+    /// `roots/list`) with `params`.
+    fn answer(method: str, params: std.json.Value) -> std.json.Value fails { mcp.RpcError };
+}
+
+/// Declines every elicitation, and fails sampling and roots requests.
+pub layer mcp.InputHandler.None: mcp.InputHandler {
+    fn answer(method: str, _params: std.json.Value) -> std.json.Value fails { mcp.RpcError } {
+        if method == "elicitation/create" { return std.json.Value.parse("{\"action\":\"decline\"}") ?? std.json.Value.Null }
+        fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "this client doesn't answer ${method}" }
+    }
+}
+
+/// What a client connects to, and how.
+pub struct mcp.ClientConfig {
+    /// The MCP endpoint, `http://host:port/path` or `https://...`.
+    pub url: str
+    pub info: mcp.Implementation = mcp.Implementation { name: "blood-mcp", version: "0.1.0" }
+    /// `mcp.MODERN_VERSION` to negotiate the newest revision, or a 2025 one to use `initialize`.
+    pub preferred: str = mcp.MODERN_VERSION
+    /// The client capabilities to declare, as JSON text. Declare `elicitation`, `sampling` and
+    /// `roots` only when the `mcp.InputHandler` answers them.
+    pub capabilities: str = "{}"
+    /// Headers sent on every request (such as `Authorization`).
+    pub headers: Vec<(str, str)> = []
+    /// How long one exchange may take.
+    pub timeout_ms: u64 = 60_000
+    /// How many rounds of input a 2026-07-28 request may need before the client gives up.
+    pub max_rounds: u64 = 8
+}
+
+/// A connection to one server.
+pub struct mcp.Client {
+    pub config: mcp.ClientConfig
+    /// The negotiated revision.
+    pub version: str
+    /// The 2025-11-25 session id, or `""`.
+    pub session: str
+    /// The server's `serverInfo`, as JSON text.
+    pub server_info: str
+    /// The server's capabilities, as JSON text.
+    pub capabilities: str
+    pub instructions: str
+    priv next_id: u64
+    /// `x-mcp-header` annotations by tool, learned from `list_tools`.
+    priv header_tools: Map<str, Vec<(Vec<str>, str)>>
+}
+
+/// Everything a client needs.
+pub bundle mcp.ClientIo = { mcp.InputHandler, http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock }
+
+/// Whether the client speaks the stateless revision with this server.
+pub fn mcp.Client.is_modern(c: mcp.Client) -> bool { c.version == mcp.MODERN_VERSION }
+
+/// Connects to `config.url` and negotiates a revision.
+pub fn mcp.Client.connect(config: mcp.ClientConfig) -> mcp.Client needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let c = mcp.Client {
+        config: config.clone(),
+        version: config.preferred.clone(),
+        session: "",
+        server_info: "{}",
+        capabilities: "{}",
+        instructions: "",
+        next_id: 1,
+        header_tools: Map.new(),
+    }
+    if config.preferred == mcp.MODERN_VERSION {
+        let found = try c.discover()
+        match found {
+            .Ok(result) => {
+                let versions = result.get_view("supportedVersions") ?? std.json.Value.Null
+                let speaks = for i in 0..versions.len() {
+                    if versions.at_view(i) is .Some(v) && v.as_str() == .Some(mcp.MODERN_VERSION) { break true }
+                } else { false }
+                if speaks {
+                    c.capabilities = (result.get_view("capabilities") ?? std.json.Value.Null).encode()
+                    c.instructions = (result.get_view("instructions") ?? std.json.Value.Null).as_str() ?? ""
+                    let meta = result.get_view("_meta") ?? std.json.Value.Null
+                    c.server_info = (meta.get_view("io.modelcontextprotocol/serverInfo") ?? std.json.Value.Null).encode()
+                    return c
+                }
+            },
+            .Err(e) => {
+                // A transport failure is real; anything else means the server predates discovery.
+                if e is .Transport { .. } { fail e }
+            },
+        }
+        c.version = "2025-11-25"
+    }
+    c.initialize()?
+    c
+}
+
+/// `server/discover`'s result.
+priv fn mcp.Client.discover(mut c: mcp.Client) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let saved = c.version.clone()
+    c.version = mcp.MODERN_VERSION
+    let r = try c.request("server/discover", "{}")
+    c.version = saved
+    r?
+}
+
+/// The 2025-11-25 handshake: `initialize`, then `notifications/initialized`.
+priv fn mcp.Client.initialize(mut c: mcp.Client) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let params = "{\"protocolVersion\":${std.json.encode(c.version)},\"capabilities\":${c.config.capabilities},\"clientInfo\":${std.json.encode(c.config.info)}}"
+    let result = c.request("initialize", params)?
+    let v = (result.get_view("protocolVersion") ?? std.json.Value.Null).as_str() ?? ""
+    if !mcp.supports_version(v) { fail mcp.ClientError.Protocol { detail: "the server answered initialize with unsupported version ${v}" } }
+    c.version = v
+    c.capabilities = (result.get_view("capabilities") ?? std.json.Value.Null).encode()
+    c.server_info = (result.get_view("serverInfo") ?? std.json.Value.Null).encode()
+    c.instructions = (result.get_view("instructions") ?? std.json.Value.Null).as_str() ?? ""
+    c.notify("notifications/initialized", "{}")?
+}
+
+/// Ends the 2025-11-25 session (`DELETE`). Does nothing on 2026-07-28.
+pub fn mcp.Client.close(c: mcp.Client) needs { mcp.ClientIo } {
+    if c.session.is_empty() { return }
+    let req = mcp.base_request(c, .Delete)
+    let _ = try mcp.exchange_once(c, req)
+}
+
+/// Every tool, across pages. Leaves out (with a warning on standard error) a tool whose
+/// `inputSchema` isn't an object or whose `x-mcp-header` annotations are invalid.
+pub fn mcp.Client.list_tools(mut c: mcp.Client) -> Vec<mcp.Tool> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let out: Vec<mcp.Tool> = []
+    let cursor = ""
+    loop {
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+        let result = c.request("tools/list", params)?
+        let tools = result.get_view("tools") ?? std.json.Value.Null
+        for i in 0..tools.len() {
+            let .Some(t) = tools.at_view(i) else { continue }
+            let name = (t.get_view("name") ?? std.json.Value.Null).as_str() ?? ""
+            let schema = t.get_view("inputSchema") ?? std.json.Value.Null
+            if !schema.is_object() {
+                mcp.warn("leaving out tool ${name}: its inputSchema is not a JSON Schema object")
+                continue
+            }
+            let headers = mcp.header_params(schema.to_owned())
+            if mcp.invalid_headers(schema.to_owned(), headers) is .Some(why) {
+                mcp.warn("leaving out tool ${name}: ${why}")
+                continue
+            }
+            let tool = std.json.decode<mcp.Tool>(t.encode()) catch {
+                std.json.Bad { .. } => {
+                    mcp.warn("leaving out tool ${name}: its definition doesn't parse")
+                    continue
+                },
+            }
+            c.header_tools.insert(name.clone(), headers)
+            out.push(tool)
+        }
+        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        if cursor.is_empty() { return out }
+    }
+}
+
+/// Calls tool `name` with `args` (a JSON object, or `Null`).
+pub fn mcp.Client.call_tool(mut c: mcp.Client, name: str, args: std.json.Value) -> mcp.CallToolResult needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let a = if args.is_null() { "{}" } else { args.encode() }
+    let result = c.request_named("tools/call", "{\"name\":${std.json.encode(name)},\"arguments\":${a}}", name, args)?
+    std.json.decode<mcp.CallToolResult>(result.encode()) catch {
+        e => fail mcp.ClientError.Protocol { detail: "tools/call result: ${e.format()}" },
+    }
+}
+
+/// Every resource, across pages, as JSON values.
+pub fn mcp.Client.list_resources(mut c: mcp.Client) -> Vec<std.json.Value> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    c.paged("resources/list", "resources")?
+}
+
+/// Every resource template, across pages.
+pub fn mcp.Client.list_resource_templates(mut c: mcp.Client) -> Vec<std.json.Value> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    c.paged("resources/templates/list", "resourceTemplates")?
+}
+
+/// The contents at `uri`.
+pub fn mcp.Client.read_resource(mut c: mcp.Client, uri: str) -> Vec<mcp.ResourceContents> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let result = c.request_named("resources/read", "{\"uri\":${std.json.encode(uri)}}", uri, std.json.Value.Null)?
+    let contents = (result.get_view("contents") ?? std.json.Value.Null).encode()
+    std.json.decode<Vec<mcp.ResourceContents>>(contents) catch {
+        e => fail mcp.ClientError.Protocol { detail: "resources/read result: ${e.format()}" },
+    }
+}
+
+/// Every prompt, across pages.
+pub fn mcp.Client.list_prompts(mut c: mcp.Client) -> Vec<std.json.Value> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    c.paged("prompts/list", "prompts")?
+}
+
+/// Prompt `name` with `args`.
+pub fn mcp.Client.get_prompt(mut c: mcp.Client, name: str, args: Map<str, str>) -> mcp.GetPromptResult needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let result = c.request_named("prompts/get", "{\"name\":${std.json.encode(name)},\"arguments\":${std.json.encode(args)}}", name, std.json.Value.Null)?
+    std.json.decode<mcp.GetPromptResult>(result.encode()) catch {
+        e => fail mcp.ClientError.Protocol { detail: "prompts/get result: ${e.format()}" },
+    }
+}
+
+/// Completions for argument `argument` of prompt (`ref_type: "ref/prompt"`) or resource
+/// template (`"ref/resource"`) `ref_name`.
+pub fn mcp.Client.complete(mut c: mcp.Client, ref_type: str, ref_name: str, argument: str, value: str) -> mcp.Completion needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let key = if ref_type == "ref/resource" { "uri" } else { "name" }
+    let params = "{\"ref\":{\"type\":${std.json.encode(ref_type)},\"${key}\":${std.json.encode(ref_name)}},\"argument\":{\"name\":${std.json.encode(argument)},\"value\":${std.json.encode(value)}}}"
+    let result = c.request("completion/complete", params)?
+    std.json.decode<mcp.Completion>((result.get_view("completion") ?? std.json.Value.Null).encode()) catch {
+        e => fail mcp.ClientError.Protocol { detail: "completion/complete result: ${e.format()}" },
+    }
+}
+
+/// `ping` (2025-11-25 only; 2026-07-28 removed it).
+pub fn mcp.Client.ping(mut c: mcp.Client) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let _ = c.request("ping", "{}")?
+}
+
+priv fn mcp.Client.paged(mut c: mcp.Client, method: str, field: str) -> Vec<std.json.Value> needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let out: Vec<std.json.Value> = []
+    let cursor = ""
+    loop {
+        let params = if cursor.is_empty() { "{}" } else { "{\"cursor\":${std.json.encode(cursor)}}" }
+        let result = c.request(method, params)?
+        let items = result.get_view(field) ?? std.json.Value.Null
+        for i in 0..items.len() {
+            if items.at_view(i) is .Some(v) { out.push(v.to_owned()) }
+        }
+        cursor = (result.get_view("nextCursor") ?? std.json.Value.Null).as_str() ?? ""
+        if cursor.is_empty() { return out }
+    }
+}
+
+/// Sends request `method` with `params` (a JSON object as text) and returns its result.
+pub fn mcp.Client.request(mut c: mcp.Client, method: str, params: str) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+    c.request_named(method, params, "", std.json.Value.Null)?
+}
+
+/// `request`, for a method that names something: `name` becomes `Mcp-Name`, and for a tool
+/// call, `args` feeds the `Mcp-Param-*` headers.
+priv fn mcp.Client.request_named(mut c: mcp.Client, method: str, params: str, name: str, args: std.json.Value) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+    if !c.is_modern() { return c.request_legacy(method, params)? }
+    let base = params.clone()
+    let retried_header = false
+    loop (round: u64 = 0) {
+        let id = c.next_id
+        c.next_id += 1
+        let with_meta = mcp.with_fields(base, "\"_meta\":${mcp.request_meta_json(c)}")
+        let body = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${with_meta}}"
+        let req = mcp.post_request(c, body, method, name, args)?
+        let reply = try mcp.exchange_modern(c, req, id)
+        let result = match move reply {
+            .Ok(r) => r,
+            .Err(mcp.ClientError.Rpc { code, message, data }) => {
+                // A tool's definition may have changed: list again, and retry once.
+                if code == mcp.HEADER_MISMATCH && method == "tools/call" && !retried_header {
+                    retried_header = true
+                    let _ = c.list_tools()?
+                    continue(round)
+                }
+                fail mcp.ClientError.Rpc { code, message, data }
+            },
+            .Err(e) => fail e,
+        }
+        let kind = (result.get_view("resultType") ?? std.json.Value.Null).as_str() ?? "complete"
+        if kind != "input_required" { return result }
+        if round + 1 >= c.config.max_rounds { fail mcp.ClientError.Protocol { detail: "${method} still needs input after ${c.config.max_rounds} rounds" } }
+        base = mcp.retry_params(params, result)?
+        continue(round + 1)
+    }
+}
+
+/// The request's params for the next MRTR round: the original params, the answers to every
+/// input request, and the server's `requestState` when it sent one.
+priv fn mcp.retry_params(params: str, result: std.json.Value) -> str needs { mcp.InputHandler } fails { mcp.ClientError } {
+    let answers: Vec<str> = []
+    if result.get_view("inputRequests") is .Some(requests) {
+        let std.json.Value.Object { keys, values } = requests else { fail mcp.ClientError.Protocol { detail: "inputRequests is not an object" } }
+        for i in 0..keys.len() {
+            let r = values.get(i)
+            let m = (r.get_view("method") ?? std.json.Value.Null).as_str() ?? ""
+            let p = r.get("params") ?? std.json.Value.Null
+            let answer = mcp.InputHandler.answer(m, p) catch {
+                e => fail mcp.ClientError.Rpc { code: e.code, message: e.message, data: e.data },
+            }
+            answers.push("${std.json.encode(keys.get(i))}:${answer.encode()}")
+        }
+    }
+    let extra = "\"inputResponses\":{${std.text.join(answers, ",")}}"
+    if (result.get_view("requestState") ?? std.json.Value.Null).as_str() is .Some(state) {
+        extra.push(",\"requestState\":${std.json.encode(state)}")
+    }
+    mcp.with_fields(params, extra)
+}
+
+/// A 2025-11-25 request: the session's headers, and requests the server sends on the call's
+/// stream answered as they arrive.
+priv fn mcp.Client.request_legacy(mut c: mcp.Client, method: str, params: str) -> std.json.Value needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let id = c.next_id
+    c.next_id += 1
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":${id},\"method\":${std.json.encode(method)},\"params\":${params}}"
+    let req = mcp.post_request(c, body, method, "", std.json.Value.Null)?
+    let (result, session) = mcp.exchange_legacy(c, req, id)?
+    if method == "initialize" && !session.is_empty() { c.session = session }
+    result
+}
+
+/// Sends notification `method` with `params`.
+pub fn mcp.Client.notify(c: mcp.Client, method: str, params: str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let p = if c.is_modern() { mcp.with_fields(params, "\"_meta\":${mcp.request_meta_json(c)}") } else { params.clone() }
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":${p}}"
+    let req = mcp.post_request(c, body, method, "", std.json.Value.Null)?
+    let (status, _, text) = mcp.exchange_once(c, req)?
+    if status >= 400 { fail mcp.ClientError.Protocol { detail: "${method} got HTTP ${status}: ${text}" } }
+}
+
+/// The `_meta` a 2026-07-28 request carries.
+priv fn mcp.request_meta_json(c: mcp.Client) -> str {
+    "{\"io.modelcontextprotocol/protocolVersion\":${std.json.encode(c.version)},\"io.modelcontextprotocol/clientInfo\":${std.json.encode(c.config.info)},\"io.modelcontextprotocol/clientCapabilities\":${c.config.capabilities}}"
+}
+
+/// A request to the endpoint with the config's and the session's headers.
+priv fn mcp.base_request(c: mcp.Client, method: http.Method) -> http.ClientRequest {
+    let t = c.config.timeout_ms
+    let req = http.ClientRequest.new(method, c.config.url).with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: t, total_ms: 0, idle_ms: t })
+    let all: Vec<(str, str)> = c.config.headers.clone()
+    if !c.session.is_empty() { all.push(("Mcp-Session-Id", c.session.clone())) }
+    if c.version != "" && c.version != "2025-03-26" { all.push(("MCP-Protocol-Version", c.version.clone())) }
+    for (n, v) in all {
+        req = (try req.clone().with_header(n, v)).ok() ?? req
+    }
+    req
+}
+
+/// A POST of `body`, with the 2026-07-28 request metadata headers when they apply.
+priv fn mcp.post_request(c: mcp.Client, body: str, method: str, name: str, args: std.json.Value) -> http.ClientRequest fails { mcp.ClientError } {
+    let req = mcp.base_request(c, .Post).with_json_body(body)
+    let extra: Vec<(str, str)> = [("Accept", "application/json, text/event-stream")]
+    if c.is_modern() {
+        extra.push(("Mcp-Method", method.clone()))
+        if !name.is_empty() { extra.push(("Mcp-Name", mcp.encode_header_value(name))) }
+        if method == "tools/call" {
+            for (path, header) in c.header_tools.get_cloned(name) ?? [] {
+                let v = mcp.value_at_path(args, path)
+                let text = match v {
+                    std.json.Value.Str { value } => value.clone(),
+                    std.json.Value.Bool { value } => if value { "true" } else { "false" },
+                    std.json.Value.Number { value } => value.text.clone(),
+                    _ => continue,
+                }
+                extra.push(("Mcp-Param-${header}", mcp.encode_header_value(text)))
+            }
+        }
+    }
+    for (n, v) in extra {
+        req = req.with_header(n, v) catch {
+            e => fail mcp.ClientError.Protocol { detail: "header ${n}: ${std.text.show(e)}" },
+        }
+    }
+    req
+}
+
+priv fn mcp.value_at_path(args: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let cur = args.clone()
+    for k in path {
+        cur = cur.get(k) ?? return std.json.Value.Null
+    }
+    cur
+}
+
+/// Why a tool's `x-mcp-header` annotations are invalid, or `None`.
+pub fn mcp.invalid_headers(schema: std.json.Value, found: Vec<(Vec<str>, str)>) -> Option<str> {
+    let seen: Vec<str> = []
+    for (path, name) in found {
+        if name.is_empty() { return .Some("an x-mcp-header is empty") }
+        for i in 0..name.len() {
+            if !mcp.is_tchar(name.byte(i)) { return .Some("x-mcp-header '${name}' is not an HTTP token") }
+        }
+        let lower = name.lower()
+        if seen.contains(lower) { return .Some("x-mcp-header '${name}' is not unique") }
+        seen.push(lower)
+        let prop = mcp.schema_at(schema, path)
+        let kind = (prop.get_view("type") ?? std.json.Value.Null).as_str() ?? ""
+        if !(kind == "string" || kind == "integer" || kind == "boolean") {
+            return .Some("x-mcp-header '${name}' is on a parameter that isn't a string, integer or boolean")
+        }
+    }
+    // An annotation anywhere but along `properties` invalidates the tool.
+    if mcp.stray_header(schema, false, 0) { return .Some("an x-mcp-header is outside a chain of properties") }
+    .None
+}
+
+priv fn mcp.schema_at(schema: std.json.Value, path: Vec<str>) -> std.json.Value {
+    let cur = schema.clone()
+    for k in path {
+        let props = cur.get("properties") ?? return std.json.Value.Null
+        cur = props.get(k) ?? return std.json.Value.Null
+    }
+    cur
+}
+
+/// Whether `v` holds an `x-mcp-header` somewhere other than a property reached through
+/// `properties` alone (`reachable` says whether `v` itself is such a property).
+priv fn mcp.stray_header(v: std.json.Value, reachable: bool, depth: u64) -> bool {
+    if depth > 32 { return false }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let k = keys.get(i)
+                if k == "x-mcp-header" && !reachable { return true }
+                if k == "properties" {
+                    let props = values.get(i)
+                    if props is std.json.Value.Object { keys: pk, values: pv } {
+                        for j in 0..pk.len() {
+                            if mcp.stray_header(pv.get(j), reachable || depth == 0, depth + 1) { return true }
+                        }
+                    }
+                } else if k != "x-mcp-header" {
+                    if mcp.stray_header(values.get(i), false, depth + 1) { return true }
+                }
+            }
+            false
+        },
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                if mcp.stray_header(items.get(i), false, depth + 1) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+priv fn mcp.is_tchar(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        || b == '!' || b == '#' || b == '$' || b == '%' || b == '&' || b == '\'' || b == '*' || b == '+'
+        || b == '-' || b == '.' || b == '^' || b == '_' || b == '`' || b == '|' || b == '~'
+}
+
+priv fn mcp.warn(text: str) {
+    // Warnings go to standard error, which a stdio server's client may log.
+    let _ = dbg(text.clone())
+}
+
+/// One exchange: status, the `Mcp-Session-Id` header, and the body.
+priv fn mcp.exchange_once(c: mcp.Client, req: http.ClientRequest) -> (u16, str, str) needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcp.ClientError } {
+    let _ = c
+    try {
+        let s = http.HttpStream.open(req, mcp.stream_config())?
+        defer http.HttpStream.close(move s)
+        let session = s.header("mcp-session-id") ?? ""
+        let body = s.read_all_bytes()?
+        (s.status(), session, std.text.from_utf8_lossy(body.view_of()))
+    } catch {
+        e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
+    }
+}
+
+priv fn mcp.stream_config() -> http.StreamConfig {
+    http.StreamConfig { allow_http: true, allow_private_ips: true, max_body_bytes: .Some(64 * 1024 * 1024) }
+}
+
+/// The result of request `id` from one 2026-07-28 exchange: a JSON answer, or the response on
+/// an SSE stream (notifications before it are dropped).
+priv fn mcp.exchange_modern(c: mcp.Client, req: http.ClientRequest, id: u64) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcp.ClientError } {
+    let _ = c
+    let answer = try {
+        let s = http.HttpStream.open(req, mcp.stream_config())?
+        defer http.HttpStream.close(move s)
+        let kind = s.header("content-type") ?? ""
+        if kind.starts_with("text/event-stream") {
+            let parser = http.SseParser.new()
+            let found = ""
+            while s.next_sse(mut parser)? is .Some(event) {
+                if mcp.is_response_to(event.data, id) {
+                    found = event.data.clone()
+                    break
+                }
+            }
+            (s.status(), found)
+        } else {
+            let body = s.read_all_bytes()?
+            (s.status(), std.text.from_utf8_lossy(body.view_of()))
+        }
+    } catch {
+        e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
+    }
+    mcp.reply_result(answer.0, answer.1)?
+}
+
+/// The result in response text `text`, or its error.
+priv fn mcp.reply_result(status: u16, text: str) -> std.json.Value fails { mcp.ClientError } {
+    if text.is_empty() { fail mcp.ClientError.Protocol { detail: "HTTP ${status} without a response" } }
+    let v = std.json.Value.parse(text) catch {
+        std.json.Bad { .. } => fail mcp.ClientError.Protocol { detail: "HTTP ${status}: ${text}" },
+    }
+    if v.get_view("error") is .Some(err) {
+        let code = (err.get_view("code") ?? std.json.Value.Null).as_i64() ?? mcp.INTERNAL_ERROR
+        let message = (err.get_view("message") ?? std.json.Value.Null).as_str() ?? ""
+        let data = match err.get_view("data") {
+            .Some(d) => d.encode(),
+            .None => "",
+        }
+        fail mcp.ClientError.Rpc { code, message, data }
+    }
+    v.get("result") catch {
+        NotFound { .. } => fail mcp.ClientError.Protocol { detail: "HTTP ${status}: no result in ${text}" },
+    }
+}
+
+priv fn mcp.is_response_to(data: str, id: u64) -> bool {
+    let v = (try std.json.Value.parse(data)).ok() ?? return false
+    v.get_view("method").is_none() && (v.get_view("id") ?? std.json.Value.Null).as_u64() == .Some(id)
+}
+
+/// A 2025-11-25 exchange: answers requests the server sends on the stream, and when the
+/// server closes the stream early, resumes it with `GET` and `Last-Event-ID` after its `retry`.
+/// Answers the result and the `Mcp-Session-Id` header.
+priv fn mcp.exchange_legacy(c: mcp.Client, req: http.ClientRequest, id: u64) -> (std.json.Value, str) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let (status, session, text, last_id, retry) = mcp.read_legacy(c, req, id)?
+    if !text.is_empty() { return (mcp.reply_result(status, text)?, session) }
+    if last_id.is_empty() { fail mcp.ClientError.Protocol { detail: "HTTP ${status} without a response" } }
+    // Resume the stream.
+    let cursor = last_id
+    loop (attempt: u64 = 0) {
+        if attempt > 5 { fail mcp.ClientError.Protocol { detail: "the stream ended without a response after ${attempt} reconnects" } }
+        std.sys.Clock.sleep(std.time.millis(retry.to_i64()))
+        let get = mcp.base_request(c, .Get)
+        let get = (try get.clone().with_header("Accept", "text/event-stream")).ok() ?? get
+        let get = (try get.clone().with_header("Last-Event-ID", cursor)).ok() ?? get
+        let (s2, _, t2, l2, _) = mcp.read_legacy(c, get, id)?
+        if !t2.is_empty() { return (mcp.reply_result(s2, t2)?, session) }
+        if !l2.is_empty() { cursor = l2 }
+        continue(attempt + 1)
+    }
+}
+
+/// Reads one 2025-11-25 response: status, session header, the response to `id` (or `""`), the
+/// last event id seen, and the `retry` the server asked for.
+priv fn mcp.read_legacy(c: mcp.Client, req: http.ClientRequest, id: u64) -> (u16, str, str, str, u64) needs { mcp.ClientIo } fails { mcp.ClientError } {
+    let pending: Vec<str> = []
+    let out = try {
+        let s = http.HttpStream.open(req, mcp.stream_config())?
+        defer http.HttpStream.close(move s)
+        let session = s.header("mcp-session-id") ?? ""
+        let kind = s.header("content-type") ?? ""
+        if !kind.starts_with("text/event-stream") {
+            let body = s.read_all_bytes()?
+            (s.status(), session, std.text.from_utf8_lossy(body.view_of()), "", 0u64)
+        } else {
+            let parser = http.SseParser.new()
+            let found = ""
+            let last = ""
+            let retry: u64 = 1000
+            while s.next_sse(mut parser)? is .Some(event) {
+                if !event.id.is_empty() { last = event.id.clone() }
+                if event.retry is .Some(r) { retry = r }
+                if event.data.is_empty() { continue }
+                if mcp.is_response_to(event.data, id) {
+                    found = event.data.clone()
+                    break
+                }
+                // A request from the server: answer it once the stream is read past it.
+                if mcp.is_server_request(event.data) { mcp.answer_server_request(c, event.data) }
+            }
+            (s.status(), session, found, last, retry)
+        }
+    } catch {
+        e => fail mcp.ClientError.Transport { detail: std.text.show(e) },
+    }
+    let _ = pending
+    out
+}
+
+priv fn mcp.is_server_request(data: str) -> bool {
+    let v = (try std.json.Value.parse(data)).ok() ?? return false
+    v.get_view("method").is_some() && v.get_view("id").is_some()
+}
+
+/// Answers a request the server sent on a 2025-11-25 stream, with a separate POST.
+priv fn mcp.answer_server_request(c: mcp.Client, data: str) needs { mcp.ClientIo } {
+    let v = std.json.Value.parse(data) ?? return
+    let id = (v.get_view("id") ?? std.json.Value.Null).encode()
+    let method = (v.get_view("method") ?? std.json.Value.Null).as_str() ?? ""
+    let params = v.get("params") ?? std.json.Value.Null
+    let answer = try mcp.InputHandler.answer(method, params)
+    let body = match answer {
+        .Ok(r) => mcp.result_response(id, r.encode()),
+        .Err(e) => mcp.error_response(id, e),
+    }
+    let req = mcp.base_request(c, .Post).with_json_body(body)
+    let req = (try req.clone().with_header("Accept", "application/json, text/event-stream")).ok() ?? req
+    let _ = try mcp.exchange_once(c, req)
+}
