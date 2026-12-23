@@ -220,5 +220,7 @@ test "http: other paths go to the program's routes, and the MCP endpoint can be 
         assert missing.status == 404
         assert root.status == 200
         assert root.body.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert host_allowed(mcp.HttpConfig { allowed_hosts: ["*"] }, "rss2mcp.example.dev")
+        assert !host_allowed(mcp.HttpConfig { allowed_hosts: ["a.example"] }, "b.example")
     }
 }

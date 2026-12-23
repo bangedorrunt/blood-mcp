@@ -175,7 +175,7 @@ On 2026-07-28:
 |---|---|---|
 | `path` | `"/mcp"` | The MCP endpoint. |
 | `workers` | `16` | Connections served at once. |
-| `allowed_hosts` | `[]` | Hosts the `Host` and `Origin` headers may name. Empty allows only `localhost`, `127.0.0.1` and `[::1]`. |
+| `allowed_hosts` | `[]` | Hosts the `Host` and `Origin` headers may name. Empty allows only `localhost`, `127.0.0.1` and `[::1]`; `"*"` allows any, for a public server. |
 | `idle_ms` | `30000` | How long an idle keep-alive connection stays open. |
 | `max_body` | 4 MiB | The largest request body. |
 | `retry_ms` | `500` | The `retry` a stream asks clients to wait before reconnecting. |

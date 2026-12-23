@@ -12,6 +12,7 @@ pub struct mcp.HttpConfig {
     pub workers: u64 = 16
     /// Host names the `Host` and `Origin` headers may carry (ports aside). Empty allows only
     /// `localhost`, `127.0.0.1` and `[::1]`, which protects a local server from DNS rebinding.
+    /// `"*"` allows any: for a public server behind a router that names it by several hosts.
     pub allowed_hosts: Vec<str> = []
     /// How long an idle keep-alive connection stays open.
     pub idle_ms: u64 = 30_000
@@ -482,7 +483,7 @@ priv fn mcp.host_allowed(config: mcp.HttpConfig, host: str) -> bool {
     if config.allowed_hosts.is_empty() {
         return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
     }
-    config.allowed_hosts.contains(host)
+    config.allowed_hosts.contains("*") || config.allowed_hosts.contains(host)
 }
 
 /// The host part of a `Host` header value: `example.com:8080` → `example.com`, `[::1]:80` → `[::1]`.
