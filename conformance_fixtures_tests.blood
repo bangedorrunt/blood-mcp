@@ -1,0 +1,196 @@
+/// The tools, resources and prompts the MCP conformance kit's server scenarios call. The kit
+/// fixes their names, arguments and (for some) their output.
+namespace mcp.conformance
+
+const PNG: str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg=="
+const WAV: str = "UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA="
+
+priv fn tool(name: str, description: str) -> mcp.Tool {
+    mcp.Tool { name: name.clone(), description: .Some(description.clone()) }
+}
+
+priv fn tool_with(name: str, description: str, schema: str) -> mcp.Tool {
+    mcp.Tool { name: name.clone(), description: .Some(description.clone()), input_schema: schema.clone() }
+}
+
+priv fn string_arg_schema(arg: str) -> str {
+    "{\"type\":\"object\",\"properties\":{\"${arg}\":{\"type\":\"string\"}},\"required\":[\"${arg}\"]}"
+}
+
+const ELICIT_DEFAULTS: str = "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\",\"default\":\"John Doe\"},\"age\":{\"type\":\"integer\",\"default\":30},\"score\":{\"type\":\"number\",\"default\":95.5},\"status\":{\"type\":\"string\",\"enum\":[\"active\",\"inactive\",\"pending\"],\"default\":\"active\"},\"verified\":{\"type\":\"boolean\",\"default\":true}}}"
+
+const ELICIT_ENUMS: str = "{\"type\":\"object\",\"properties\":{\"untitledSingle\":{\"type\":\"string\",\"enum\":[\"option1\",\"option2\",\"option3\"]},\"titledSingle\":{\"type\":\"string\",\"oneOf\":[{\"const\":\"value1\",\"title\":\"First Option\"},{\"const\":\"value2\",\"title\":\"Second Option\"},{\"const\":\"value3\",\"title\":\"Third Option\"}]},\"legacyEnum\":{\"type\":\"string\",\"enum\":[\"opt1\",\"opt2\",\"opt3\"],\"enumNames\":[\"Option One\",\"Option Two\",\"Option Three\"]},\"untitledMulti\":{\"type\":\"array\",\"items\":{\"type\":\"string\",\"enum\":[\"option1\",\"option2\",\"option3\"]}},\"titledMulti\":{\"type\":\"array\",\"items\":{\"anyOf\":[{\"const\":\"value1\",\"title\":\"First Choice\"},{\"const\":\"value2\",\"title\":\"Second Choice\"},{\"const\":\"value3\",\"title\":\"Third Choice\"}]}}}}"
+
+const ELICIT_USER: str = "{\"type\":\"object\",\"properties\":{\"username\":{\"type\":\"string\"},\"email\":{\"type\":\"string\"}},\"required\":[\"username\",\"email\"]}"
+
+const SCHEMA_2020_12: str = "{\"$$schema\":\"https://json-schema.org/draft/2020-12/schema\",\"type\":\"object\",\"$$defs\":{\"address\":{\"type\":\"object\",\"properties\":{\"street\":{\"type\":\"string\"},\"city\":{\"type\":\"string\"}}}},\"properties\":{\"name\":{\"type\":\"string\"},\"address\":{\"$$ref\":\"#/$$defs/address\"}},\"additionalProperties\":false}"
+
+priv fn elicited_text(prefix: str, e: mcp.Elicited) -> str {
+    "${prefix}: action=${e.action}, content=${e.content.encode()}"
+}
+
+pub layer mcp.conformance.Tools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> {
+        [
+            tool("test_simple_text", "Returns simple text for testing"),
+            tool("test_image_content", "Returns image content for testing"),
+            tool("test_audio_content", "Returns audio content for testing"),
+            tool("test_embedded_resource", "Returns embedded resource content for testing"),
+            tool("test_multiple_content_types", "Returns multiple content types for testing"),
+            tool("test_tool_with_logging", "Tool that emits log notifications during execution"),
+            tool("test_tool_with_progress", "Tool that emits progress notifications during execution"),
+            tool("test_error_handling", "Always returns an error for testing"),
+            tool_with("test_sampling", "Tool that tests sampling capability", string_arg_schema("prompt")),
+            tool_with("test_elicitation", "Tool that tests elicitation capability", string_arg_schema("message")),
+            tool("test_elicitation_sep1034_defaults", "Tool that tests elicitation with default values"),
+            tool("test_elicitation_sep1330_enums", "Tool that tests elicitation with enum schemas"),
+            tool_with("json_schema_2020_12_tool", "Tool with JSON Schema 2020-12 features", SCHEMA_2020_12),
+            tool("test_reconnection", "Closes the SSE connection mid-call, then answers on the resumed stream"),
+        ]
+    }
+
+    fn call(ctx: mcp.Ctx, name: str, args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        match name {
+            "test_simple_text" => mcp.CallToolResult.text("This is a simple text response for testing."),
+            "test_image_content" => mcp.CallToolResult { content: [.Image { data: PNG, mime_type: "image/png" }] },
+            "test_audio_content" => mcp.CallToolResult { content: [.Audio { data: WAV, mime_type: "audio/wav" }] },
+            "test_embedded_resource" => mcp.CallToolResult {
+                content: [.Resource { resource: mcp.ResourceContents { uri: "test://embedded-resource", mime_type: .Some("text/plain"), text: .Some("This is an embedded resource content.") } }],
+            },
+            "test_multiple_content_types" => mcp.CallToolResult {
+                content: [
+                    mcp.text("Multiple content types test:"),
+                    .Image { data: PNG, mime_type: "image/png" },
+                    .Resource { resource: mcp.ResourceContents { uri: "test://mixed-content-resource", mime_type: .Some("application/json"), text: .Some("{\"test\":\"data\",\"value\":123}") } },
+                ],
+            },
+            "test_tool_with_logging" => {
+                mcp.log(ctx, .Info, "Tool execution started")
+                std.sys.Clock.sleep(std.time.millis(50))
+                mcp.log(ctx, .Info, "Tool processing data")
+                std.sys.Clock.sleep(std.time.millis(50))
+                mcp.log(ctx, .Info, "Tool execution completed")
+                mcp.CallToolResult.text("Logging test completed successfully.")
+            },
+            "test_tool_with_progress" => {
+                mcp.progress(ctx, 0, 100, "")
+                std.sys.Clock.sleep(std.time.millis(50))
+                mcp.progress(ctx, 50, 100, "")
+                std.sys.Clock.sleep(std.time.millis(50))
+                mcp.progress(ctx, 100, 100, "")
+                mcp.CallToolResult.text("Progress test completed successfully.")
+            },
+            "test_error_handling" => fail mcp.ToolError { message: "This tool intentionally returns an error for testing" },
+            "test_sampling" => {
+                let prompt = (args.get_view("prompt") ?? std.json.Value.Null).as_str() ?? ""
+                let reply = mcp.sample_text(ctx, prompt, 100)?
+                mcp.CallToolResult.text("LLM response: ${reply}")
+            },
+            "test_elicitation" => {
+                let message = (args.get_view("message") ?? std.json.Value.Null).as_str() ?? ""
+                let e = mcp.elicit(ctx, message, ELICIT_USER)?
+                mcp.CallToolResult.text(elicited_text("User response", e))
+            },
+            "test_elicitation_sep1034_defaults" => {
+                let e = mcp.elicit(ctx, "Please provide your information", ELICIT_DEFAULTS)?
+                mcp.CallToolResult.text(elicited_text("Elicitation completed", e))
+            },
+            "test_elicitation_sep1330_enums" => {
+                let e = mcp.elicit(ctx, "Please select options", ELICIT_ENUMS)?
+                mcp.CallToolResult.text(elicited_text("Elicitation completed", e))
+            },
+            "json_schema_2020_12_tool" => mcp.CallToolResult.text("JSON Schema 2020-12 tool called successfully."),
+            "test_reconnection" => {
+                std.sys.Clock.sleep(std.time.millis(50))
+                mcp.close_connection(ctx)
+                std.sys.Clock.sleep(std.time.millis(1000))
+                mcp.CallToolResult.text("Reconnection test completed successfully.")
+            },
+            _ => fail mcp.RpcError.not_found("tool ${name}"),
+        }
+    }
+}
+
+priv fn text_contents(uri: str, mime: str, text: str) -> mcp.ResourceContents {
+    mcp.ResourceContents { uri: uri.clone(), mime_type: .Some(mime.clone()), text: .Some(text.clone()) }
+}
+
+pub layer mcp.conformance.Resources: mcp.Resources {
+    fn list() -> Vec<mcp.Resource> {
+        [
+            mcp.Resource { uri: "test://static-text", name: "Static Text", description: .Some("A static text resource"), mime_type: .Some("text/plain") },
+            mcp.Resource { uri: "test://static-binary", name: "Static Binary", description: .Some("A static binary resource"), mime_type: .Some("image/png") },
+            mcp.Resource { uri: "test://watched-resource", name: "Watched Resource", description: .Some("A watched resource for subscription testing"), mime_type: .Some("text/plain") },
+        ]
+    }
+    fn templates() -> Vec<mcp.ResourceTemplate> {
+        [mcp.ResourceTemplate { uri_template: "test://template/{id}/data", name: "Template Data", description: .Some("A template resource"), mime_type: .Some("application/json") }]
+    }
+    fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
+        if uri == "test://static-text" { return [text_contents(uri, "text/plain", "This is the content of the static text resource.")] }
+        if uri == "test://static-binary" { return [mcp.ResourceContents { uri: uri.clone(), mime_type: .Some("image/png"), blob: .Some(PNG) }] }
+        if uri == "test://watched-resource" { return [text_contents(uri, "text/plain", "Watched resource content.")] }
+        if uri.starts_with("test://template/") && uri.ends_with("/data") {
+            let id = uri[16..uri.len() - 5]
+            return [text_contents(uri, "application/json", "{\"id\":\"${id}\",\"templateTest\":true,\"data\":\"Data for ID: ${id}\"}")]
+        }
+        fail mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "resource not found: ${uri}" }
+    }
+}
+
+priv fn user(move content: mcp.Content) -> mcp.PromptMessage {
+    mcp.PromptMessage { role: .User, content }
+}
+
+priv fn arg(name: str, description: str, required: bool) -> mcp.PromptArgument {
+    mcp.PromptArgument { name: name.clone(), description: .Some(description.clone()), required: .Some(required) }
+}
+
+pub layer mcp.conformance.Prompts: mcp.Prompts {
+    fn list() -> Vec<mcp.Prompt> {
+        [
+            mcp.Prompt { name: "test_simple_prompt", description: .Some("Simple prompt for testing") },
+            mcp.Prompt { name: "test_prompt_with_arguments", description: .Some("Parameterized prompt for testing"), arguments: [arg("arg1", "First test argument", true), arg("arg2", "Second test argument", true)] },
+            mcp.Prompt { name: "test_prompt_with_embedded_resource", description: .Some("Prompt with embedded resource for testing"), arguments: [arg("resourceUri", "URI of resource to embed", true)] },
+            mcp.Prompt { name: "test_prompt_with_image", description: .Some("Prompt with image for testing") },
+        ]
+    }
+    fn get(_ctx: mcp.Ctx, name: str, args: Map<str, str>) -> mcp.GetPromptResult fails { mcp.RpcError } {
+        match name {
+            "test_simple_prompt" => mcp.GetPromptResult { messages: [user(move mcp.text("This is a simple prompt for testing."))] },
+            "test_prompt_with_arguments" => {
+                let a1 = args.get_cloned("arg1") ?? ""
+                let a2 = args.get_cloned("arg2") ?? ""
+                mcp.GetPromptResult { messages: [user(move mcp.text("Arguments received: arg1=${a1}, arg2=${a2}"))] }
+            },
+            "test_prompt_with_embedded_resource" => {
+                let uri = args.get_cloned("resourceUri") ?? "test://static-text"
+                mcp.GetPromptResult {
+                    messages: [
+                        user(move .Resource { resource: text_contents(uri, "text/plain", "This is embedded resource content.") }),
+                        user(move mcp.text("Please process the embedded resource above.")),
+                    ],
+                }
+            },
+            "test_prompt_with_image" => mcp.GetPromptResult {
+                messages: [user(move .Image { data: PNG, mime_type: "image/png" }), user(move mcp.text("Please analyze the image above."))],
+            },
+            _ => fail mcp.RpcError.not_found("prompt ${name}"),
+        }
+    }
+}
+
+pub layer mcp.conformance.Completions: mcp.Completions {
+    fn complete(req: mcp.CompleteRequest) -> mcp.Completion fails { mcp.RpcError } {
+        let all: Vec<str> = ["paris", "park", "party"]
+        let values = all.filter { v => v.starts_with(req.value) }
+        mcp.Completion { values, total: .Some(values.len()), has_more: .Some(false) }
+    }
+}
+
+/// Every fixture, as one provider.
+pub bundle mcp.conformance.Fixtures = { mcp.conformance.Tools, mcp.conformance.Resources, mcp.conformance.Prompts, mcp.conformance.Completions }
+
+pub fn mcp.conformance.server() -> mcp.Server {
+    mcp.Server { info: mcp.Implementation { name: "blood-mcp-conformance", version: "0.1.0" } }
+}

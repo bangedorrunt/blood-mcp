@@ -1,0 +1,112 @@
+/// What a server offers, as services: a program provides one layer for each of `mcp.Tools`,
+/// `mcp.Resources`, `mcp.Prompts` and `mcp.Completions` (the `.None` layers offer nothing). A
+/// server advertises a capability when its list isn't empty.
+namespace mcp
+
+/// A JSON-RPC error, sent to the client as the request's `error`.
+@derive(std.Show)
+pub struct mcp.RpcError {
+    pub code: i64
+    pub message: str
+}
+
+pub const mcp.PARSE_ERROR: i64 = -32700
+pub const mcp.INVALID_REQUEST: i64 = -32600
+pub const mcp.METHOD_NOT_FOUND: i64 = -32601
+pub const mcp.INVALID_PARAMS: i64 = -32602
+pub const mcp.INTERNAL_ERROR: i64 = -32603
+/// `resources/read` for a URI the server doesn't have.
+pub const mcp.RESOURCE_NOT_FOUND: i64 = -32002
+
+pub fn mcp.RpcError.invalid_params(message: str) -> mcp.RpcError {
+    mcp.RpcError { code: mcp.INVALID_PARAMS, message: message.clone() }
+}
+
+pub fn mcp.RpcError.not_found(what: str) -> mcp.RpcError {
+    mcp.RpcError { code: mcp.INVALID_PARAMS, message: "unknown ${what}" }
+}
+
+/// A tool that ran and failed. The client gets a result with `isError: true` and `message` as
+/// its text, so the model can see what went wrong.
+@derive(std.Show)
+pub struct mcp.ToolError {
+    pub message: str
+}
+
+/// The request a handler is answering. Pass it to `mcp.log`, `mcp.progress`, `mcp.sample` and
+/// `mcp.elicit` so their messages reach the client on the right stream.
+@derive(std.Show)
+pub struct mcp.Ctx {
+    /// The session (`""` without one).
+    pub session: str
+    /// The stream the request's messages go out on.
+    pub stream: u64
+    /// The request's `id`, as JSON text.
+    pub request_id: str = "null"
+    /// `_meta.progressToken`, as JSON text, or `""` when the client didn't ask for progress.
+    pub progress_token: str = ""
+}
+
+pub shareable service mcp.Tools {
+    fn list() -> Vec<mcp.Tool>;
+    /// Runs tool `name` with `args` (the request's `arguments` object). Fail `ToolError` when
+    /// the tool ran and failed, and `RpcError` (`RpcError.not_found("tool ${name}")`) for an
+    /// unknown tool or arguments that don't fit.
+    fn call(ctx: mcp.Ctx, name: str, args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError };
+}
+
+pub shareable service mcp.Resources {
+    fn list() -> Vec<mcp.Resource>;
+    fn templates() -> Vec<mcp.ResourceTemplate>;
+    /// The contents at `uri`. Fail `RpcError` with `RESOURCE_NOT_FOUND` when there are none.
+    fn read(ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError };
+}
+
+pub shareable service mcp.Prompts {
+    fn list() -> Vec<mcp.Prompt>;
+    fn get(ctx: mcp.Ctx, name: str, args: Map<str, str>) -> mcp.GetPromptResult fails { mcp.RpcError };
+}
+
+pub shareable service mcp.Completions {
+    fn complete(req: mcp.CompleteRequest) -> mcp.Completion fails { mcp.RpcError };
+}
+
+/// No tools.
+pub layer mcp.Tools.None: mcp.Tools {
+    fn list() -> Vec<mcp.Tool> { [] }
+    fn call(_ctx: mcp.Ctx, name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        fail mcp.RpcError.not_found("tool ${name}")
+    }
+}
+
+/// No resources.
+pub layer mcp.Resources.None: mcp.Resources {
+    fn list() -> Vec<mcp.Resource> { [] }
+    fn templates() -> Vec<mcp.ResourceTemplate> { [] }
+    fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
+        fail mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "resource not found: ${uri}" }
+    }
+}
+
+/// No prompts.
+pub layer mcp.Prompts.None: mcp.Prompts {
+    fn list() -> Vec<mcp.Prompt> { [] }
+    fn get(_ctx: mcp.Ctx, name: str, _args: Map<str, str>) -> mcp.GetPromptResult fails { mcp.RpcError } {
+        fail mcp.RpcError.not_found("prompt ${name}")
+    }
+}
+
+/// No suggestions.
+pub layer mcp.Completions.None: mcp.Completions {
+    fn complete(_req: mcp.CompleteRequest) -> mcp.Completion fails { mcp.RpcError } { mcp.Completion {} }
+}
+
+/// Decodes a tool's `args` as `T`, failing `INVALID_PARAMS` when they don't fit.
+pub fn mcp.decode_args<T: std.Json>(args: std.json.Value) -> T fails { mcp.RpcError } {
+    let text = if args.is_null() { "{}" } else { args.encode() }
+    try {
+        std.json.decode<T>(text)?
+    } catch {
+        e => fail mcp.RpcError.invalid_params("invalid arguments: ${e.format()}"),
+    }
+}

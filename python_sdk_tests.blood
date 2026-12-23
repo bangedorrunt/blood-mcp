@@ -1,0 +1,63 @@
+/// Interop with the official Python MCP SDK's Streamable HTTP client, run in a container on the
+/// host network. Passes without running when no Docker daemon answers.
+namespace mcp.conformance
+
+const PYTHON_MCP_VERSION: str = "1.30.0"
+
+priv fn python_image() -> str { "blood-mcp-python-sdk:${PYTHON_MCP_VERSION}" }
+
+const PYTHON_CLIENT: str = """
+import asyncio, sys
+from mcp import ClientSession
+from mcp.client.streamable_http import streamablehttp_client
+
+async def main(url):
+    async with streamablehttp_client(url) as (read, write, _):
+        async with ClientSession(read, write) as s:
+            init = await s.initialize()
+            print("server", init.serverInfo.name)
+            tools = await s.list_tools()
+            print("tools", len(tools.tools))
+            r = await s.call_tool("test_simple_text", {})
+            print("text", r.content[0].text)
+            e = await s.call_tool("test_error_handling", {})
+            print("error", e.isError)
+            p = await s.get_prompt("test_prompt_with_arguments", {"arg1": "a", "arg2": "b"})
+            print("prompt", p.messages[0].content.text)
+            res = await s.read_resource("test://static-text")
+            print("resource", res.contents[0].text)
+            await s.set_logging_level("info")
+            print("done")
+
+asyncio.run(main(sys.argv[1]))
+"""
+
+priv fn ensure_python_image() needs { testcontainers.Engine } fails { testcontainers.Error } {
+    if testcontainers.image_exists(python_image())? { return }
+    let dockerfile = "FROM python:3.12-slim\nRUN pip install --no-cache-dir mcp==${PYTHON_MCP_VERSION}\n"
+    let _ = testcontainers.build(python_image(), [testcontainers.File { path: "Dockerfile", text: dockerfile }])?
+}
+
+test "interop: the Python SDK client lists, calls, reads and gets prompts" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, testcontainers.Engine.Live, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        if !testcontainers.available() { return }
+        ensure_python_image()?
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let spec = testcontainers.Spec {
+            image: python_image(),
+            cmd: ["python", "-c", PYTHON_CLIENT, "http://localhost:${port}/mcp"],
+            network: .Host,
+            pull: .Never,
+        }
+        let (code, logs) = scope {
+            let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 4 }, listener) }
+            defer std.tasks.Task.cancel(move server)
+            testcontainers.with_container(spec) { c => (c.wait(120_000)?, c.logs()?) }?
+        }
+        if code != 0 { let _ = dbg(logs.stderr) }
+        assert code == 0
+        assert logs.stdout == "server blood-mcp-conformance\ntools 14\ntext This is a simple text response for testing.\nerror True\nprompt Arguments received: arg1=a, arg2=b\nresource This is the content of the static text resource.\ndone\n"
+    }
+}

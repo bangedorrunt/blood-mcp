@@ -1,3 +1,0 @@
-namespace mcp
-
-pub const mcp.LATEST_PROTOCOL_VERSION: str = "2025-11-25"

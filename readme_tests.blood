@@ -1,0 +1,118 @@
+/// The README's examples, so they keep compiling and working.
+namespace readme
+
+@derive(std.Json)
+priv struct GreetArgs { name: str }
+
+priv layer GreeterTools: mcp.Tools {
+    fn list() -> Vec<mcp.Tool> {
+        [mcp.Tool {
+            name: "greet",
+            description: .Some("Says hello"),
+            input_schema: "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}",
+        }]
+    }
+    fn call(_ctx: mcp.Ctx, name: str, args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        match name {
+            "greet" => {
+                let a = mcp.decode_args<GreetArgs>(args)?
+                if a.name.is_empty() { fail mcp.ToolError { message: "name is empty" } }
+                mcp.CallToolResult.text("Hello, ${a.name}!")
+            },
+            _ => fail mcp.RpcError.not_found("tool ${name}"),
+        }
+    }
+}
+
+priv fn greeter() -> mcp.Server {
+    mcp.Server { info: mcp.Implementation { name: "greeter", version: "1.0.0" } }
+}
+
+priv layer SlowTools: mcp.Tools needs { mcp.Sessions, std.sys.Clock } {
+    fn list() -> Vec<mcp.Tool> { [mcp.Tool { name: "count", description: .Some("Counts to three") }] }
+    fn call(ctx: mcp.Ctx, _name: str, _args: std.json.Value) -> mcp.CallToolResult fails { mcp.ToolError, mcp.RpcError } {
+        mcp.log(ctx, .Info, "counting")
+        for i in 1..=3u64 {
+            mcp.progress(ctx, i, 3, "step ${i}")
+            std.sys.Clock.sleep(std.time.millis(10))
+        }
+        mcp.CallToolResult.text("done")
+    }
+}
+
+priv layer Docs: mcp.Resources {
+    fn list() -> Vec<mcp.Resource> {
+        [mcp.Resource { uri: "docs://readme", name: "README", mime_type: .Some("text/markdown") }]
+    }
+    fn templates() -> Vec<mcp.ResourceTemplate> { [] }
+    fn read(_ctx: mcp.Ctx, uri: str) -> Vec<mcp.ResourceContents> fails { mcp.RpcError } {
+        if uri != "docs://readme" { fail mcp.RpcError { code: mcp.RESOURCE_NOT_FOUND, message: "no ${uri}" } }
+        [mcp.ResourceContents { uri: uri.clone(), mime_type: .Some("text/markdown"), text: .Some("# Hello") }]
+    }
+}
+
+priv fn feed(line: str) needs { std.sys.Stdio.CaptureControl } {
+    std.sys.Stdio.CaptureControl.feed_text("${line}\n")
+}
+
+test "readme: the greeter answers over stdio" {
+    provide { std.sys.Clock.Live, std.sys.Net.Live, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        feed("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")
+        feed("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"Blood\"}}}")
+        mcp.serve_stdio(greeter(), 4)
+        let out = std.sys.Stdio.CaptureControl.stdout_text() ?? ""
+        assert out.contains("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"Hello, Blood!\"}]}}")
+    }
+}
+
+test "readme: bad arguments are a protocol error and a tool failure is a result" {
+    provide { std.sys.Host, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let bad = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{}}}")?)
+        assert bad.contains("\"code\":-32602")
+        let empty = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"greet\",\"arguments\":{\"name\":\"\"}}}")?)
+        assert empty == "{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"name is empty\"}],\"isError\":true}}"
+    }
+}
+
+test "readme: logging and progress reach the request's stream" {
+    provide { std.sys.Host, mcp.Sessions.Memory, SlowTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        mcp.Sessions.open("s")
+        let stream = mcp.Sessions.open_stream("s", .Detached)
+        let call = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"count\",\"_meta\":{\"progressToken\":7}}}"
+        let reply = mcp.handle(greeter(), "s", stream, mcp.parse(call)?)
+        assert reply.contains("\"text\":\"done\"")
+        let events = mcp.Sessions.backlog(stream, 0).events
+        assert events.len() == 4
+        assert events[0].1.contains("\"data\":\"counting\"")
+        assert events[3].1.contains("\"progressToken\":7,\"progress\":3,\"total\":3,\"message\":\"step 3\"")
+    }
+}
+
+test "readme: resources list and read" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, Docs, mcp.Prompts.None, mcp.Completions.None } {
+        let read = mcp.handle(greeter(), "", 0, mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"docs://readme\"}}")?)
+        assert read == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"contents\":[{\"uri\":\"docs://readme\",\"mimeType\":\"text/markdown\",\"text\":\"# Hello\"}]}}"
+    }
+}
+
+test "readme: the greeter serves Streamable HTTP" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, GreeterTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let listener = mcp.listen_local(0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let reply = scope {
+            let server = fork { mcp.serve_http(greeter(), mcp.HttpConfig {}, listener) }
+            defer std.tasks.Task.cancel(move server)
+            let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+            defer std.sys.Net.close_quiet(move fd)
+            let req = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nAccept: application/json, text/event-stream\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+            std.sys.Net.send(fd, std.bytes.of_str(req).view_of())?
+            let out = std.bytes.Bytes.new()
+            while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
+            std.text.from_utf8_lossy(out.view_of())
+        }
+        assert reply.starts_with("HTTP/1.1 200 OK")
+        assert reply.contains("\"serverInfo\":{\"name\":\"greeter\",\"version\":\"1.0.0\"}")
+    }
+}

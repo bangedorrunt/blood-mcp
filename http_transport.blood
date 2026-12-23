@@ -1,0 +1,430 @@
+/// The Streamable HTTP transport (MCP 2025-11-25): one endpoint taking POST (client messages),
+/// GET (an SSE stream for the server's messages, or a resumed stream with `Last-Event-ID`) and
+/// DELETE (ending a session). Requests whose handlers may talk to the client (`tools/call`,
+/// `prompts/get`, `resources/read`) answer with an SSE stream; the rest answer with JSON.
+namespace mcp
+
+/// Settings for `serve_http`.
+pub struct mcp.HttpConfig {
+    /// The MCP endpoint's path.
+    pub path: str = "/mcp"
+    /// How many connections are served at once. Each open SSE stream holds one.
+    pub workers: u64 = 16
+    /// Host names the `Host` and `Origin` headers may carry (ports aside). Empty allows only
+    /// `localhost`, `127.0.0.1` and `[::1]`, which protects a local server from DNS rebinding.
+    pub allowed_hosts: Vec<str> = []
+    /// How long an idle keep-alive connection stays open.
+    pub idle_ms: u64 = 30_000
+    /// The largest request body accepted.
+    pub max_body: u64 = 4_194_304
+    /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
+    pub retry_ms: u64 = 500
+}
+
+/// A listener on `127.0.0.1:port`; port `0` picks a free one (see `std.sys.Net.local_port`).
+pub fn mcp.listen_local(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+}
+
+/// Serves MCP over Streamable HTTP on `listener` until the enclosing task scope is cancelled,
+/// with `config.workers` connections at a time.
+pub fn mcp.serve_http(server: mcp.Server, config: mcp.HttpConfig, listener: std.os.Fd) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
+    std.sys.Net.set_nonblocking(listener, true) ?? ()
+    let raw = listener.borrow().raw_fd()
+    let _ = std.tasks.run_workers(config.workers) { _ => mcp.accept_loop(server, config, raw) }
+}
+
+/// A parsed request: the head's fields this transport reads, and the body.
+priv struct HttpRequest {
+    method: http.Method
+    path: str
+    host: str
+    origin: str
+    accept: str
+    content_type: str
+    session: str
+    protocol: str
+    last_event_id: str
+    keep_alive: bool
+    body: str
+}
+
+priv fn mcp.accept_loop(server: mcp.Server, config: mcp.HttpConfig, listener: i32) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let lfd = std.os.from_raw(listener)
+        let r = try std.sys.Net.accept_nonblocking(lfd)
+        let _ = std.os.into_raw(move lfd)
+        match move r {
+            .Ok(conn) => {
+                std.sys.Net.set_nonblocking(conn, true) ?? ()
+                mcp.serve_conn(server, config, conn.borrow().raw_fd())
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => {
+                let _ = mcp.wait_readable(listener, 200)
+            },
+        }
+    }
+}
+
+/// Waits up to `timeout_ms` for `fd` to be readable (or the scope to be cancelled).
+priv fn mcp.wait_readable(fd: i32, timeout_ms: u64) -> bool needs { std.sys.Poll } {
+    try {
+        let p = std.sys.Poll.open()?
+        defer { std.sys.Poll.close(mut p) ?? () }
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        let out: Vec<std.sys.PollEvent> = []
+        std.sys.Poll.wait(mut p, mut out, .Some(timeout_ms * 1_000_000))? > 0
+    } catch {
+        // A poller that can't be opened: let the caller retry the read.
+        std.sys.IoError { .. } => true,
+    }
+}
+
+/// Serves the requests on connection `fd` until it closes, goes idle or asks to close.
+priv fn mcp.serve_conn(server: mcp.Server, config: mcp.HttpConfig, fd: i32) needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let .Some(req) = mcp.read_request(config, fd, mut buf) else { return }
+        if !mcp.respond(server, config, fd, req) { return }
+    }
+}
+
+/// Reads one request from `fd` into `buf`, keeping any bytes past it. `None` when the peer
+/// closed, went idle, or sent a request this transport refuses (after answering it).
+priv fn mcp.read_request(config: mcp.HttpConfig, fd: i32, mut buf: std.bytes.Bytes) -> Option<HttpRequest> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + config.idle_ms * 1_000_000
+    let scan: u64 = 0
+    let end = loop {
+        if (try http.scan_head(buf.view_of(), mut scan)) is .Ok(e) { break e }
+        if buf.len() > 16 * 1024 { mcp.write_plain(fd, 431, "request head too large", ""); return .None }
+        if !mcp.read_more(fd, mut buf, deadline) { return .None }
+    }
+    let head = http.parse_head(buf.view_of(), end) catch {
+        http.Rejected { status, .. } => {
+            mcp.write_plain(fd, status, "bad request", "")
+            return .None
+        },
+    }
+    if head.chunked { mcp.write_plain(fd, 411, "a Content-Length is required", ""); return .None }
+    if head.content_length > config.max_body { mcp.write_plain(fd, 413, "request body too large", ""); return .None }
+    let total = end + head.content_length
+    while buf.len() < total {
+        if !mcp.read_more(fd, mut buf, deadline) { return .None }
+    }
+    let rx = buf.view_of()
+    let target = mcp.span_text(rx, head.target)
+    let q = (try target.find("?")).ok() ?? target.len()
+    let req = HttpRequest {
+        method: head.method,
+        path: target[0..q].clone(),
+        host: mcp.header_text(rx, head, "host"),
+        origin: mcp.header_text(rx, head, "origin"),
+        accept: mcp.header_text(rx, head, "accept"),
+        content_type: mcp.header_text(rx, head, "content-type"),
+        session: mcp.header_text(rx, head, "mcp-session-id"),
+        protocol: mcp.header_text(rx, head, "mcp-protocol-version"),
+        last_event_id: mcp.header_text(rx, head, "last-event-id"),
+        keep_alive: head.keep_alive,
+        body: std.text.from_utf8_lossy(rx[end..total]),
+    }
+    let rest: Vec<u8> = rx[total..rx.len()].to_vec()
+    buf.clear()
+    buf.push_bytes(rest.view_of())
+    .Some(req)
+}
+
+/// Reads what's available on `fd` into `buf`, waiting until `deadline`. `false` at end of input,
+/// on an error, at the deadline, or when the scope is cancelled.
+priv fn mcp.read_more(fd: i32, mut buf: std.bytes.Bytes, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return false }
+        let f = std.os.from_raw(fd)
+        let r = try std.sys.Net.recv_upto(f, mut buf, 64 * 1024)
+        let _ = std.os.into_raw(move f)
+        match r {
+            .Ok(n) => return n > 0,
+            .Err(e) => {
+                if !(e.kind is std.sys.IoKind.WouldBlock) { return false }
+            },
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return false }
+        let left_ms = (deadline - now) / 1_000_000
+        let _ = mcp.wait_readable(fd, std.num.min(left_ms + 1, 1000))
+    }
+}
+
+priv fn mcp.span_text(rx: [u8], s: std.bytes.Span) -> str {
+    let off = s.off.to_u64()
+    std.text.from_utf8_lossy(rx[off..off + s.len.to_u64()])
+}
+
+priv fn mcp.header_text(rx: [u8], head: http.RequestHead, name: str) -> str {
+    let found = try http.header(rx, head, name)
+    match found {
+        .Ok(span) => mcp.span_text(rx, span),
+        .Err(_) => "",
+    }
+}
+
+/// Answers `req`. Answers whether the connection may serve another request.
+priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    if req.path != config.path {
+        mcp.write_plain(fd, 404, "not found", "")
+        return req.keep_alive
+    }
+    if !mcp.host_allowed(config, mcp.host_of_authority(req.host)) {
+        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Host not allowed" }, "")
+        return req.keep_alive
+    }
+    if !req.origin.is_empty() && !mcp.host_allowed(config, mcp.host_of_origin(req.origin)) {
+        mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Origin not allowed" }, "")
+        return req.keep_alive
+    }
+    if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
+        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
+        return req.keep_alive
+    }
+    match req.method {
+        .Post => mcp.respond_post(server, config, fd, req),
+        .Get => {
+            mcp.respond_get(config, fd, req)
+            false
+        },
+        .Delete => {
+            if req.session.is_empty() {
+                mcp.write_plain(fd, 400, "MCP-Session-Id required", "")
+            } else if mcp.Sessions.close(req.session) {
+                mcp.write_plain(fd, 200, "", "")
+            } else {
+                mcp.write_plain(fd, 404, "unknown session", "")
+            }
+            req.keep_alive
+        },
+        _ => {
+            mcp.write_plain(fd, 405, "method not allowed", "Allow: GET, POST, DELETE\r\n")
+            req.keep_alive
+        },
+    }
+}
+
+priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest) -> bool needs { mcp.Features, std.sys.Net, std.sys.Random } {
+    if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
+        mcp.write_rpc_error(fd, 406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
+        return req.keep_alive
+    }
+    if !req.content_type.starts_with("application/json") {
+        mcp.write_rpc_error(fd, 415, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Content-Type must be application/json" }, "")
+        return req.keep_alive
+    }
+    let msg = mcp.parse(req.body) catch {
+        e => {
+            mcp.write_rpc_error(fd, 400, e, "")
+            return req.keep_alive
+        },
+    }
+    if msg.kind is .Request && msg.method == "initialize" {
+        let session = mcp.new_session_id()
+        mcp.Sessions.open(session)
+        let reply = mcp.handle(server, session, 0, msg)
+        mcp.write_response(fd, 200, "application/json", reply, "Mcp-Session-Id: ${session}\r\n")
+        return req.keep_alive
+    }
+    if req.session.is_empty() {
+        mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "MCP-Session-Id required" }, "")
+        return req.keep_alive
+    }
+    if !mcp.Sessions.exists(req.session) {
+        mcp.write_rpc_error(fd, 404, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unknown session" }, "")
+        return req.keep_alive
+    }
+    if !(msg.kind is .Request) {
+        let _ = mcp.handle(server, req.session, 0, msg)
+        mcp.write_response(fd, 202, "", "", "")
+        return req.keep_alive
+    }
+    if !mcp.streams_messages(msg.method) {
+        let reply = mcp.handle(server, req.session, 0, msg)
+        mcp.write_response(fd, 200, "application/json", reply, "")
+        return req.keep_alive
+    }
+    // An SSE stream: prime it, let the handler send what it needs to, then send the response.
+    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
+    let stream = mcp.Sessions.open_stream(req.session, .Sse(fd))
+    mcp.write_raw(fd, "id: ${mcp.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
+    let reply = mcp.handle(server, req.session, stream, msg)
+    let _ = mcp.Sessions.emit(stream, reply)
+    mcp.Sessions.finish(stream)
+    // Delivered unless the handler detached the connection: then a reconnect collects it.
+    if mcp.Sessions.backlog(stream, 0).known && mcp.stream_attached(stream) { mcp.Sessions.drop_stream(stream) }
+    false
+}
+
+/// Whether a request's handler may send the client messages before its response.
+priv fn mcp.streams_messages(method: str) -> bool {
+    method == "tools/call" || method == "prompts/get" || method == "resources/read"
+}
+
+/// Whether `stream` still writes to a connection. A detached stream keeps its messages.
+priv fn mcp.stream_attached(stream: u64) -> bool needs { mcp.Sessions } {
+    // A detached stream's sink is gone; emitting a probe would add a message, so ask the log:
+    // the transport marks detachment only through `Sessions.detach`, which handlers call.
+    !mcp.Sessions.is_detached(stream)
+}
+
+priv fn mcp.respond_get(config: mcp.HttpConfig, fd: i32, req: HttpRequest) needs { mcp.Sessions, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if !req.accept.contains("text/event-stream") {
+        mcp.write_plain(fd, 406, "Accept must list text/event-stream", "")
+        return
+    }
+    if req.session.is_empty() {
+        mcp.write_plain(fd, 400, "MCP-Session-Id required", "")
+        return
+    }
+    if !mcp.Sessions.exists(req.session) {
+        mcp.write_plain(fd, 404, "unknown session", "")
+        return
+    }
+    if !req.last_event_id.is_empty() {
+        mcp.resume(fd, req)
+        return
+    }
+    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
+    let stream = mcp.Sessions.open_stream(req.session, .Sse(fd))
+    mcp.Sessions.set_standalone(req.session, stream)
+    mcp.write_raw(fd, "id: ${mcp.event_id(stream, 0)}\nretry: ${config.retry_ms}\ndata: \n\n")
+    let last_ping = std.sys.Clock.now()
+    loop {
+        if std.tasks.scope_cancelled() || !mcp.Sessions.exists(req.session) || mcp.peer_closed(fd) { break }
+        if std.sys.Clock.now() - last_ping > 15_000_000_000 {
+            if !mcp.write_raw(fd, ": ping\n\n") { break }
+            last_ping = std.sys.Clock.now()
+        }
+        let _ = mcp.wait_readable(fd, 250)
+    }
+    if mcp.Sessions.standalone(req.session) == stream { mcp.Sessions.set_standalone(req.session, 0) }
+    mcp.Sessions.drop_stream(stream)
+}
+
+/// Replays a stream from `Last-Event-ID` and follows it until it finishes.
+priv fn mcp.resume(fd: i32, req: HttpRequest) needs { mcp.Sessions, std.sys.Net, std.sys.Clock } {
+    let .Some((stream, seq)) = mcp.parse_event_id(req.last_event_id) else {
+        mcp.write_plain(fd, 400, "malformed Last-Event-ID", "")
+        return
+    }
+    if !mcp.Sessions.backlog(stream, seq).known || mcp.Sessions.session_of(stream) != req.session {
+        mcp.write_plain(fd, 404, "unknown stream", "")
+        return
+    }
+    mcp.write_head(fd, 200, "Content-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n")
+    let cursor = seq
+    loop {
+        let b = mcp.Sessions.backlog(stream, cursor)
+        for (n, data) in b.events {
+            if !mcp.write_raw(fd, mcp.sse_event(mcp.event_id(stream, n), data)) { return }
+            cursor = n
+        }
+        if b.done || !b.known {
+            mcp.Sessions.drop_stream(stream)
+            return
+        }
+        if std.tasks.scope_cancelled() || mcp.peer_closed(fd) { return }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+}
+
+/// Whether the peer has closed its end of `fd` (a readable socket with nothing to read).
+priv fn mcp.peer_closed(fd: i32) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let probe = std.bytes.Bytes.new()
+    let r = try std.sys.Net.recv_upto(f, mut probe, 1)
+    let _ = std.os.into_raw(move f)
+    match r {
+        .Ok(n) => n == 0,
+        .Err(e) => !(e.kind is std.sys.IoKind.WouldBlock),
+    }
+}
+
+/// `host` (from `Host` or an origin, without port) is one the config allows.
+priv fn mcp.host_allowed(config: mcp.HttpConfig, host: str) -> bool {
+    if config.allowed_hosts.is_empty() {
+        return host == "localhost" || host == "127.0.0.1" || host == "[::1]"
+    }
+    config.allowed_hosts.contains(host)
+}
+
+/// The host part of a `Host` header value: `example.com:8080` → `example.com`, `[::1]:80` → `[::1]`.
+pub fn mcp.host_of_authority(authority: str) -> str {
+    if authority.starts_with("[") {
+        let close = (try authority.find("]")).ok() ?? return authority.clone()
+        return authority[0..close + 1].clone()
+    }
+    let colon = (try authority.find(":")).ok() ?? authority.len()
+    authority[0..colon].lower()
+}
+
+/// The host part of an `Origin` header value: `http://localhost:3000` → `localhost`.
+pub fn mcp.host_of_origin(origin: str) -> str {
+    let scheme_end = try origin.find("://")
+    let start = match scheme_end {
+        .Ok(at) => at + 3,
+        .Err(_) => 0,
+    }
+    let rest = origin[start..origin.len()]
+    let slash = (try rest.find("/")).ok() ?? rest.len()
+    mcp.host_of_authority(rest[0..slash].clone())
+}
+
+/// A new session id: 128 random bits as hex.
+priv fn mcp.new_session_id() -> str needs { std.sys.Random } {
+    let bytes = std.sys.Random.bytes(16) ?? [0u8; 16].to_vec()
+    std.enc.hex_str_in(bytes.view_of(), .Lower)
+}
+
+priv fn mcp.reason(status: u16) -> str {
+    match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        406 => "Not Acceptable",
+        411 => "Length Required",
+        413 => "Content Too Large",
+        415 => "Unsupported Media Type",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    }
+}
+
+priv fn mcp.write_raw(fd: i32, text: str) -> bool needs { std.sys.Net } {
+    let f = std.os.from_raw(fd)
+    let ok = (try std.sys.Net.send(f, std.bytes.of_str(text).view_of())).is_ok()
+    let _ = std.os.into_raw(move f)
+    ok
+}
+
+priv fn mcp.write_head(fd: i32, status: u16, headers: str) needs { std.sys.Net } {
+    let _ = mcp.write_raw(fd, "HTTP/1.1 ${status} ${mcp.reason(status)}\r\n${headers}\r\n")
+}
+
+/// A complete response. `content_type` of `""` sends no `Content-Type`.
+priv fn mcp.write_response(fd: i32, status: u16, content_type: str, body: str, headers: str) needs { std.sys.Net } {
+    let head = "HTTP/1.1 ${status} ${mcp.reason(status)}\r\n"
+    if !content_type.is_empty() { head.push("Content-Type: ${content_type}\r\n") }
+    head.push("Content-Length: ${body.len()}\r\n${headers}\r\n")
+    head.push(body)
+    let _ = mcp.write_raw(fd, head)
+}
+
+priv fn mcp.write_plain(fd: i32, status: u16, text: str, headers: str) needs { std.sys.Net } {
+    mcp.write_response(fd, status, if text.is_empty() { "" } else { "text/plain; charset=utf-8" }, text, headers)
+}
+
+/// An HTTP error whose body is a JSON-RPC error response without an id.
+priv fn mcp.write_rpc_error(fd: i32, status: u16, e: mcp.RpcError, headers: str) needs { std.sys.Net } {
+    mcp.write_response(fd, status, "application/json", mcp.error_response("null", e), headers)
+}

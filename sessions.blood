@@ -1,0 +1,312 @@
+/// Sessions and their outbound streams. A stream carries the server's messages for one request
+/// (or a client's standalone GET stream) and keeps them, so a client that reconnects with
+/// `Last-Event-ID` gets what it missed. Server-to-client requests (`sampling/createMessage`,
+/// `elicitation/create`) go out on the stream of the request that made them; the client's
+/// response comes back through `deliver`.
+namespace mcp
+
+/// Where a stream's messages are written as they're emitted.
+@derive(Copy, Eq, std.Show)
+pub enum mcp.Sink {
+    /// Nowhere yet: messages wait in the stream until a client reads them.
+    Detached
+    /// An SSE response on socket `fd`.
+    Sse(i32)
+    /// Standard output, one message per line (stdio transport).
+    Stdout
+}
+
+priv struct SessionState {
+    log_level: mcp.LogLevel = .Debug
+    client_caps: str = "{}"
+    protocol: str = mcp.PROTOCOL_VERSION
+    subscriptions: Vec<str> = []
+    next_request: u64 = 0
+    standalone: u64 = 0
+}
+
+priv struct StreamState {
+    session: str
+    sink: mcp.Sink
+    events: Vec<str> = []
+    done: bool = false
+}
+
+priv struct State {
+    sessions: Map<str, SessionState> = Map.new()
+    streams: Map<u64, StreamState> = Map.new()
+    responses: Map<str, str> = Map.new()
+    next_stream: u64 = 1
+}
+
+/// Events a reconnecting client hasn't seen, and whether the stream is finished.
+pub struct mcp.Backlog {
+    /// `(sequence number, data)` pairs, oldest first.
+    pub events: Vec<(u64, str)>
+    pub done: bool
+    /// Whether the stream exists at all.
+    pub known: bool
+}
+
+pub shareable service mcp.Sessions {
+    fn open(session: str);
+    /// Ends `session` and its streams. Answers whether it existed.
+    fn close(session: str) -> bool;
+    fn exists(session: str) -> bool;
+    /// Records what `initialize` said: the negotiated revision and the client's capabilities.
+    fn set_client(session: str, protocol: str, capabilities: str);
+    /// The client's capabilities, as JSON text.
+    fn client_capabilities(session: str) -> str;
+    fn set_log_level(session: str, level: mcp.LogLevel);
+    fn log_level(session: str) -> mcp.LogLevel;
+    fn subscribe(session: str, uri: str);
+    fn unsubscribe(session: str, uri: str);
+    /// Sessions subscribed to `uri`.
+    fn subscribers(uri: str) -> Vec<str>;
+    /// A new stream for `session`, writing to `sink`.
+    fn open_stream(session: str, sink: mcp.Sink) -> u64;
+    /// Makes `stream` the session's standalone stream (an SSE GET without `Last-Event-ID`).
+    fn set_standalone(session: str, stream: u64);
+    /// The session's standalone stream, or `0`.
+    fn standalone(session: str) -> u64;
+    /// Appends a message to `stream` and writes it to the stream's sink. Answers its sequence
+    /// number (`0` when the stream is gone).
+    fn emit(stream: u64, message: str) -> u64;
+    /// Stops writing `stream` to its sink; later messages wait for a reconnect.
+    fn detach(stream: u64);
+    /// Marks `stream` as finished: it will get no more messages.
+    fn finish(stream: u64);
+    /// Messages on `stream` after sequence number `after`.
+    fn backlog(stream: u64, after: u64) -> mcp.Backlog;
+    /// Forgets `stream`.
+    fn drop_stream(stream: u64);
+    /// Whether `stream` has no sink (it was detached, or doesn't exist).
+    fn is_detached(stream: u64) -> bool;
+    /// The session `stream` belongs to, or `""`.
+    fn session_of(stream: u64) -> str;
+    /// The next id for a server-to-client request on `session`.
+    fn next_request_id(session: str) -> u64;
+    /// Stores the client's response to request `id` (JSON text) on `session`.
+    fn deliver(session: str, id: str, message: str);
+    /// Takes the response to request `id`, if it has arrived.
+    fn take_response(session: str, id: str) -> Option<str>;
+}
+
+/// Sessions in memory.
+pub layer mcp.Sessions.Memory: mcp.Sessions needs { std.sys.Net, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<State>> = std.sync.Shared.new_mutex<State>(State {})
+
+    fn open(session: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.sessions.insert(session.clone(), SessionState {}) }
+    }
+    fn close(session: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let existed = s.sessions.remove(session).is_some()
+            let gone: Vec<u64> = []
+            for id in s.streams.keys_view() {
+                if s.streams.get_view(id) is .Some(st) && st.session == session { gone.push(id) }
+            }
+            for id in gone { let _ = s.streams.remove(id) }
+            existed
+        }
+    }
+    fn exists(session: str) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => s.sessions.contains(session) }
+    }
+    fn set_client(session: str, protocol: str, capabilities: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            st.protocol = protocol.clone()
+            st.client_caps = capabilities.clone()
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn client_capabilities(session: str) -> str {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_view(session) {
+                .Some(st) => st.client_caps.clone(),
+                .None => "{}",
+            }
+        }
+    }
+    fn set_log_level(session: str, level: mcp.LogLevel) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            st.log_level = level
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn log_level(session: str) -> mcp.LogLevel {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_view(session) {
+                .Some(st) => st.log_level,
+                .None => mcp.LogLevel.Debug,
+            }
+        }
+    }
+    fn subscribe(session: str, uri: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            if !st.subscriptions.contains(uri) { st.subscriptions.push(uri.clone()) }
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn unsubscribe(session: str, uri: str) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            st.subscriptions = st.subscriptions.filter { u => u != uri }
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn subscribers(uri: str) -> Vec<str> {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let out: Vec<str> = []
+            for id in s.sessions.keys_view() {
+                if s.sessions.get_view(id) is .Some(st) && st.subscriptions.contains(uri) { out.push(id.clone()) }
+            }
+            out
+        }
+    }
+    fn open_stream(session: str, sink: mcp.Sink) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let id = s.next_stream
+            s.next_stream += 1
+            s.streams.insert(id, StreamState { session: session.clone(), sink })
+            id
+        }
+    }
+    fn set_standalone(session: str, stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            st.standalone = stream
+            s.sessions.insert(session.clone(), st)
+        }
+    }
+    fn standalone(session: str) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.sessions.get_view(session) {
+                .Some(st) => st.standalone,
+                .None => 0,
+            }
+        }
+    }
+    fn emit(stream: u64, message: str) -> u64 {
+        let (seq, sink) = std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.remove(stream) else { return (0u64, mcp.Sink.Detached) }
+            st.events.push(message.clone())
+            let seq = st.events.len()
+            let sink = st.sink
+            s.streams.insert(stream, st)
+            // Lines on standard output must not interleave, so they're written under the lock.
+            if sink is .Stdout { let _ = mcp.write_sink(sink, stream, seq, message) }
+            (seq, sink)
+        }
+        if seq > 0 && sink is .Sse && !mcp.write_sink(sink, stream, seq, message) {
+            std.sync.Shared.with_mutex(state) { mut s => mcp.set_sink(mut s, stream, .Detached) }
+        }
+        seq
+    }
+    fn detach(stream: u64) {
+        let sink = std.sync.Shared.with_mutex(state) { mut s =>
+            let old = mcp.sink_of(s, stream)
+            mcp.set_sink(mut s, stream, .Detached)
+            old
+        }
+        if sink is .Sse(raw) {
+            let fd = std.os.from_raw(raw)
+            std.sys.Net.shutdown_write(fd) ?? ()
+            let _ = std.os.into_raw(move fd)
+        }
+    }
+    fn finish(stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            if s.streams.remove(stream) is .Some(st) {
+                st.done = true
+                s.streams.insert(stream, st)
+            }
+        }
+    }
+    fn backlog(stream: u64, after: u64) -> mcp.Backlog {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let .Some(st) = s.streams.get_view(stream) else { return mcp.Backlog { events: [], done: true, known: false } }
+            let events: Vec<(u64, str)> = []
+            for i in after..st.events.len() { events.push((i + 1, st.events[i].clone())) }
+            mcp.Backlog { events, done: st.done, known: true }
+        }
+    }
+    fn drop_stream(stream: u64) {
+        std.sync.Shared.with_mutex(state) { mut s => let _ = s.streams.remove(stream) }
+    }
+    fn is_detached(stream: u64) -> bool {
+        std.sync.Shared.with_mutex(state) { mut s => mcp.sink_of(s, stream) is .Detached }
+    }
+    fn session_of(stream: u64) -> str {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            match s.streams.get_view(stream) {
+                .Some(st) => st.session.clone(),
+                .None => "",
+            }
+        }
+    }
+    fn next_request_id(session: str) -> u64 {
+        std.sync.Shared.with_mutex(state) { mut s =>
+            let st = s.sessions.remove(session) ?? SessionState {}
+            st.next_request += 1
+            let id = st.next_request
+            s.sessions.insert(session.clone(), st)
+            id
+        }
+    }
+    fn deliver(session: str, id: str, message: str) {
+        std.sync.Shared.with_mutex(state) { mut s => s.responses.insert("${session}\n${id}", message.clone()) }
+    }
+    fn take_response(session: str, id: str) -> Option<str> {
+        std.sync.Shared.with_mutex(state) { mut s => s.responses.remove("${session}\n${id}") }
+    }
+}
+
+priv fn mcp.sink_of(s: State, stream: u64) -> mcp.Sink {
+    match s.streams.get_view(stream) {
+        .Some(st) => st.sink,
+        .None => mcp.Sink.Detached,
+    }
+}
+
+priv fn mcp.set_sink(mut s: State, stream: u64, sink: mcp.Sink) {
+    if s.streams.remove(stream) is .Some(st) {
+        st.sink = sink
+        s.streams.insert(stream, st)
+    }
+}
+
+/// The SSE event id for message `seq` of `stream`: `<stream>-<seq>`.
+pub fn mcp.event_id(stream: u64, seq: u64) -> str { "${stream}-${seq}" }
+
+/// Splits an SSE event id from `event_id` back into `(stream, seq)`.
+pub fn mcp.parse_event_id(id: str) -> Option<(u64, u64)> {
+    let dash = (try id.find("-")).ok() ?? return .None
+    let stream = (try std.num.parse_u64(id[0..dash])).ok() ?? return .None
+    let seq = (try std.num.parse_u64(id[dash + 1..id.len()])).ok() ?? return .None
+    .Some((stream, seq))
+}
+
+/// One SSE event: an `id` and a single `data` line.
+pub fn mcp.sse_event(id: str, data: str) -> str { "id: ${id}\ndata: ${data}\n\n" }
+
+/// Writes message `seq` of `stream` to `sink`. Answers `false` when the sink is gone.
+priv fn mcp.write_sink(sink: mcp.Sink, stream: u64, seq: u64, message: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    match sink {
+        .Detached => true,
+        .Stdout => {
+            let line = "${message}\n"
+            (try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())).is_ok()
+        },
+        .Sse(raw) => {
+            let fd = std.os.from_raw(raw)
+            let frame = mcp.sse_event(mcp.event_id(stream, seq), message)
+            let ok = (try std.sys.Net.send(fd, std.bytes.of_str(frame).view_of())).is_ok()
+            let _ = std.os.into_raw(move fd)
+            ok
+        },
+    }
+}

@@ -1,0 +1,112 @@
+/// What a handler can do while it answers a request: log, report progress, and ask the client
+/// to sample an LLM or to elicit input from the user. Each takes the handler's `mcp.Ctx`.
+namespace mcp
+
+/// How long `mcp.request` waits for the client by default.
+pub const mcp.DEFAULT_REQUEST_TIMEOUT_MS: u64 = 60_000
+
+/// A JSON-RPC notification as JSON text; `params` is JSON text.
+pub fn mcp.notification(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":${std.json.encode(method)},\"params\":${params}}"
+}
+
+/// Sends a `notifications/message` log entry to the client, unless the session's level (set by
+/// `logging/setLevel`) is above `level`.
+pub fn mcp.log(ctx: mcp.Ctx, level: mcp.LogLevel, message: str) needs { mcp.Sessions } {
+    if level.rank() < mcp.Sessions.log_level(ctx.session).rank() { return }
+    let params = "{\"level\":${std.json.encode(level)},\"data\":${std.json.encode(message)}}"
+    let _ = mcp.Sessions.emit(ctx.stream, mcp.notification("notifications/message", params))
+}
+
+/// Sends `notifications/progress` when the client asked for progress (a `progressToken`);
+/// otherwise does nothing. `total` of `0` leaves it out.
+pub fn mcp.progress(ctx: mcp.Ctx, progress: u64, total: u64, message: str) needs { mcp.Sessions } {
+    if ctx.progress_token.is_empty() { return }
+    let params = "{\"progressToken\":${ctx.progress_token},\"progress\":${progress}"
+    if total > 0 { params.push(",\"total\":${total}") }
+    if !message.is_empty() { params.push(",\"message\":${std.json.encode(message)}") }
+    params.push("}")
+    let _ = mcp.Sessions.emit(ctx.stream, mcp.notification("notifications/progress", params))
+}
+
+/// Whether the client declared capability `name` (such as `"sampling"`) at `initialize`.
+pub fn mcp.client_has(ctx: mcp.Ctx, name: str) -> bool needs { mcp.Sessions } {
+    let caps = mcp.Sessions.client_capabilities(ctx.session)
+    let v = std.json.Value.parse(caps) ?? std.json.Value.Null
+    v.get_view(name).is_some()
+}
+
+/// Sends request `method` with `params` (JSON text) to the client and waits up to `timeout_ms`
+/// for its result. Fails with the client's error, or `INTERNAL_ERROR` on a timeout.
+pub fn mcp.request(ctx: mcp.Ctx, method: str, params: str, timeout_ms: u64) -> std.json.Value needs { mcp.Sessions, std.sys.Clock } fails { mcp.RpcError } {
+    let n = mcp.Sessions.next_request_id(ctx.session)
+    let message = "{\"jsonrpc\":\"2.0\",\"id\":${n},\"method\":${std.json.encode(method)},\"params\":${params}}"
+    if mcp.Sessions.emit(ctx.stream, message) == 0 {
+        fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "the request's stream is gone" }
+    }
+    let deadline = std.sys.Clock.now() + timeout_ms * 1_000_000
+    loop {
+        if mcp.Sessions.take_response(ctx.session, "${n}") is .Some(text) {
+            let reply = std.json.Value.parse(text) ?? std.json.Value.Null
+            if reply.get_view("error") is .Some(err) {
+                let code = (err.get_view("code") ?? std.json.Value.Null).as_i64() ?? mcp.INTERNAL_ERROR
+                let msg = (err.get_view("message") ?? std.json.Value.Null).as_str() ?? ""
+                fail mcp.RpcError { code, message: msg }
+            }
+            return reply.get("result") ?? std.json.Value.Null
+        }
+        if std.sys.Clock.now() >= deadline {
+            fail mcp.RpcError { code: mcp.INTERNAL_ERROR, message: "no response to ${method} within ${timeout_ms} ms" }
+        }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+/// Asks the client to sample an LLM with one user message, and returns the reply's text. Fails
+/// `ToolError` when the client can't sample.
+pub fn mcp.sample_text(ctx: mcp.Ctx, prompt: str, max_tokens: u64) -> str needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError } {
+    if !mcp.client_has(ctx, "sampling") { fail mcp.ToolError { message: "the client doesn't support sampling" } }
+    let message = mcp.PromptMessage { role: .User, content: mcp.text(prompt) }
+    let params = "{\"messages\":[${std.json.encode(message)}],\"maxTokens\":${max_tokens}}"
+    let result = mcp.request(ctx, "sampling/createMessage", params, mcp.DEFAULT_REQUEST_TIMEOUT_MS) catch {
+        e => fail mcp.ToolError { message: "sampling failed: ${e.message}" },
+    }
+    let content = result.get_view("content") ?? std.json.Value.Null
+    (content.get_view("text") ?? std.json.Value.Null).as_str() ?? ""
+}
+
+/// What the user did with an elicitation.
+pub struct mcp.Elicited {
+    /// `"accept"`, `"decline"` or `"cancel"`.
+    pub action: str
+    /// The submitted object when `action` is `"accept"`, else `Null`.
+    pub content: std.json.Value
+}
+
+/// Asks the client to show `message` and collect an object matching `schema` (JSON text, a
+/// flat object schema) from the user. Fails `ToolError` when the client can't elicit.
+pub fn mcp.elicit(ctx: mcp.Ctx, message: str, schema: str) -> mcp.Elicited needs { mcp.Sessions, std.sys.Clock } fails { mcp.ToolError } {
+    if !mcp.client_has(ctx, "elicitation") { fail mcp.ToolError { message: "the client doesn't support elicitation" } }
+    let params = "{\"message\":${std.json.encode(message)},\"requestedSchema\":${schema}}"
+    let result = mcp.request(ctx, "elicitation/create", params, mcp.DEFAULT_REQUEST_TIMEOUT_MS) catch {
+        e => fail mcp.ToolError { message: "elicitation failed: ${e.message}" },
+    }
+    let action = (result.get_view("action") ?? std.json.Value.Null).as_str() ?? "cancel"
+    mcp.Elicited { action, content: result.get("content") ?? std.json.Value.Null }
+}
+
+/// Closes the HTTP connection carrying the request's stream without ending the stream (SEP-1699
+/// polling). The client reconnects with `Last-Event-ID` and gets the rest, response included.
+pub fn mcp.close_connection(ctx: mcp.Ctx) needs { mcp.Sessions } {
+    mcp.Sessions.detach(ctx.stream)
+}
+
+/// Tells every session subscribed to `uri` that it changed (`notifications/resources/updated`),
+/// on its standalone stream.
+pub fn mcp.resource_updated(uri: str) needs { mcp.Sessions } {
+    let note = mcp.notification("notifications/resources/updated", "{\"uri\":${std.json.encode(uri)}}")
+    for session in mcp.Sessions.subscribers(uri) {
+        let stream = mcp.Sessions.standalone(session)
+        if stream > 0 { let _ = mcp.Sessions.emit(stream, note) }
+    }
+}

@@ -1,0 +1,81 @@
+/// The stdio transport: newline-delimited JSON-RPC on standard input and output. Requests run on
+/// a pool of workers, so a handler waiting for the client (sampling, elicitation) doesn't stop
+/// the server from reading the client's reply.
+namespace mcp
+
+/// The session every stdio message belongs to.
+pub const mcp.STDIO_SESSION: str = "stdio"
+
+/// Serves MCP on standard input and output until standard input ends, running up to `workers`
+/// requests at once. Nothing else may write to standard output; log to standard error.
+pub fn mcp.serve_stdio(server: mcp.Server, workers: u64) needs { mcp.Features, std.sys.Stdio, std.tasks.Tasks } {
+    mcp.Sessions.open(mcp.STDIO_SESSION)
+    let queue = std.sync.Channel.new<str>(0)
+    scope {
+        let pool = fork {
+            let _ = std.tasks.run_workers(std.num.max(workers, 1)) { _ =>
+                loop {
+                    let line = queue.recv() catch {
+                        std.sync.ChannelClosed { .. } => return,
+                    }
+                    mcp.stdio_answer(server, line)
+                }
+            }
+        }
+        mcp.stdio_read(server, queue)
+        std.sync.Channel.close(queue)
+        std.tasks.Task.join_ok(move pool)
+    }
+    std.sync.Channel.release(move queue)
+}
+
+/// Reads lines until end of input. Client responses are delivered here, at once, and
+/// `initialize` is answered here before the next line is read, so no request runs before the
+/// session knows the client's capabilities. Everything else is queued for the workers.
+priv fn mcp.stdio_read(server: mcp.Server, queue: std.sync.Channel<str>) needs { mcp.Features, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut buf) ?? 0
+        let text = std.text.from_utf8_lossy(buf.view_of())
+        let lines = text.split("\n")
+        // The last piece has no newline yet (or is empty): keep it for the next read.
+        let rest = if n == 0 { "" } else { lines[lines.len() - 1].clone() }
+        let complete = if n == 0 { lines.len() } else { lines.len() - 1 }
+        for i in 0..complete {
+            let line = lines[i].trim()
+            if line.is_empty() { continue }
+            let msg = try mcp.parse(line)
+            match msg {
+                .Ok(m) => {
+                    if m.kind is .Response {
+                        let _ = mcp.handle(server, mcp.STDIO_SESSION, 0, m)
+                    } else if m.method == "initialize" {
+                        mcp.stdio_answer(server, line)
+                    } else {
+                        if queue.send(line.clone()).is_err() { return }
+                    }
+                },
+                .Err(e) => mcp.stdio_write(mcp.error_response("null", e)),
+            }
+        }
+        if n == 0 { return }
+        buf.clear()
+        buf.push_str(rest)
+    }
+}
+
+/// Answers one queued line, sending the handler's messages and then the response.
+priv fn mcp.stdio_answer(server: mcp.Server, line: str) needs { mcp.Features } {
+    let .Ok(msg) = try mcp.parse(line) else { return }
+    let stream = mcp.Sessions.open_stream(mcp.STDIO_SESSION, .Stdout)
+    let reply = mcp.handle(server, mcp.STDIO_SESSION, stream, msg)
+    if !reply.is_empty() { let _ = mcp.Sessions.emit(stream, reply) }
+    mcp.Sessions.drop_stream(stream)
+}
+
+/// Writes one line outside any request (a parse error).
+priv fn mcp.stdio_write(message: str) needs { mcp.Sessions } {
+    let stream = mcp.Sessions.open_stream(mcp.STDIO_SESSION, .Stdout)
+    let _ = mcp.Sessions.emit(stream, message)
+    mcp.Sessions.drop_stream(stream)
+}

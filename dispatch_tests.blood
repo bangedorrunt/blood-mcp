@@ -1,0 +1,167 @@
+namespace mcp
+
+priv fn call(text: str) -> str needs { mcp.Features } fails { mcp.RpcError } {
+    mcp.handle(mcp.conformance.server(), "s", 0, mcp.parse(text)?)
+}
+
+priv fn result_of(text: str) -> std.json.Value needs { mcp.Features } fails { mcp.RpcError, std.json.Bad, NotFound } {
+    let reply = std.json.Value.parse(call(text)?)?
+    reply.get("result")?
+}
+
+test "parse sorts requests, notifications and responses" {
+    assert mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}")?.kind is .Request
+    assert mcp.parse("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")?.kind is .Notification
+    let r = mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"result\":{}}")?
+    assert r.kind is .Response
+    assert r.id == "\"a\""
+}
+
+test "parse refuses what isn't JSON-RPC 2.0" {
+    assert (try mcp.parse("{")) is .Err(mcp.RpcError { code: -32700, .. })
+    assert (try mcp.parse("[]")) is .Err(mcp.RpcError { code: -32600, .. })
+    assert (try mcp.parse("{\"jsonrpc\":\"1.0\",\"id\":1,\"method\":\"ping\"}")) is .Err(mcp.RpcError { code: -32600, .. })
+    assert (try mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}")) is .Err(mcp.RpcError { code: -32600, .. })
+    assert (try mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"params\":[1]}")) is .Err(mcp.RpcError { code: -32600, .. })
+}
+
+test "initialize negotiates the version and advertises what the layers offer" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        mcp.Sessions.open("s")
+        let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"sampling\":{}},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
+        assert r.get("protocolVersion")?.as_str() == .Some("2025-06-18")
+        let caps = r.get("capabilities")?
+        assert caps.get_view("tools").is_some()
+        assert caps.get_view("resources").is_some()
+        assert caps.get_view("prompts").is_some()
+        assert caps.get_view("logging").is_some()
+        assert caps.get_view("completions").is_some()
+        assert r.get("serverInfo")?.get("name")?.as_str() == .Some("blood-mcp-conformance")
+        assert mcp.Sessions.client_capabilities("s") == "{\"sampling\":{}}"
+    }
+}
+
+test "initialize answers an unknown version with the latest" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}")?
+        assert r.get("protocolVersion")?.as_str() == .Some("2025-11-25")
+    }
+}
+
+test "a server with no tools doesn't advertise tools" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.Tools.None, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+        let caps = std.json.Value.parse(mcp.capabilities())?
+        assert caps.get_view("tools").is_none()
+        assert caps.get_view("resources").is_none()
+        assert caps.get_view("completions").is_none()
+        assert caps.get_view("logging").is_some()
+    }
+}
+
+test "tools/call returns content, and a tool failure as isError" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let ok = result_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\",\"arguments\":{}}}")?
+        assert ok.encode() == "{\"content\":[{\"type\":\"text\",\"text\":\"This is a simple text response for testing.\"}]}"
+        let err = result_of("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"test_error_handling\"}}")?
+        assert err.get("isError")?.as_bool() == .Some(true)
+    }
+}
+
+test "an unknown tool and an unknown method are protocol errors" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let tool = call("{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}")?
+        assert tool == "{\"jsonrpc\":\"2.0\",\"id\":4,\"error\":{\"code\":-32602,\"message\":\"unknown tool nope\"}}"
+        let method = call("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"nope/nope\"}")?
+        assert method.contains("\"code\":-32601")
+    }
+}
+
+test "resources read text, templates and binary, and refuse unknown URIs" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let t = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://template/42/data\"}}")?
+        assert t.get("contents")?.at(0)?.get("text")?.as_str() == .Some("{\"id\":\"42\",\"templateTest\":true,\"data\":\"Data for ID: 42\"}")
+        let b = result_of("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://static-binary\"}}")?
+        assert b.get("contents")?.at(0)?.get_view("blob").is_some()
+        let missing = call("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/read\",\"params\":{\"uri\":\"test://nope\"}}")?
+        assert missing.contains("\"code\":-32002")
+    }
+}
+
+test "prompts get with arguments" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"prompts/get\",\"params\":{\"name\":\"test_prompt_with_arguments\",\"arguments\":{\"arg1\":\"a\",\"arg2\":\"b\"}}}")?
+        assert r.encode() == "{\"messages\":[{\"role\":\"user\",\"content\":{\"type\":\"text\",\"text\":\"Arguments received: arg1=a, arg2=b\"}}]}"
+    }
+}
+
+test "completion/complete filters by prefix" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"completion/complete\",\"params\":{\"ref\":{\"type\":\"ref/prompt\",\"name\":\"test_prompt_with_arguments\"},\"argument\":{\"name\":\"arg1\",\"value\":\"par\"}}}")?
+        assert r.encode() == "{\"completion\":{\"values\":[\"paris\",\"park\",\"party\"],\"total\":3,\"hasMore\":false}}"
+    }
+}
+
+test "logging/setLevel filters later log messages" {
+    provide { std.sys.Host, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        mcp.Sessions.open("s")
+        let stream = mcp.Sessions.open_stream("s", .Detached)
+        let ctx = mcp.Ctx { session: "s", stream }
+        let _ = result_of("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"warning\"}}")?
+        mcp.log(ctx, .Info, "hidden")
+        mcp.log(ctx, .Error, "shown")
+        let b = mcp.Sessions.backlog(stream, 0)
+        assert b.events.len() == 1
+        assert b.events[0].1 == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"error\",\"data\":\"shown\"}}"
+        assert (try mcp.parse("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"loud\"}}")).is_ok()
+        assert call("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"logging/setLevel\",\"params\":{\"level\":\"loud\"}}")?.contains("-32602")
+    }
+}
+
+test "progress goes out only when the client asked for it" {
+    provide { std.sys.Host, mcp.Sessions.Memory } {
+        mcp.Sessions.open("s")
+        let stream = mcp.Sessions.open_stream("s", .Detached)
+        mcp.progress(mcp.Ctx { session: "s", stream }, 1, 2, "")
+        assert mcp.Sessions.backlog(stream, 0).events.len() == 0
+        mcp.progress(mcp.Ctx { session: "s", stream, progress_token: "\"tok\"" }, 1, 2, "half")
+        let b = mcp.Sessions.backlog(stream, 0)
+        assert b.events[0].1 == "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{\"progressToken\":\"tok\",\"progress\":1,\"total\":2,\"message\":\"half\"}}"
+    }
+}
+
+test "a client's response reaches the waiting request" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        mcp.Sessions.open("s")
+        mcp.Sessions.set_client("s", "2025-11-25", "{\"sampling\":{}}")
+        let stream = mcp.Sessions.open_stream("s", .Detached)
+        let got = scope {
+            let asker = fork { mcp.sample_text(mcp.Ctx { session: "s", stream }, "hi", 10) ?? "failed" }
+            // The client sees the request on the stream, then answers it.
+            loop {
+                if mcp.Sessions.backlog(stream, 0).events.len() > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            let request = mcp.Sessions.backlog(stream, 0).events[0].1
+            let id = (try std.json.Value.parse(request)).ok() ?? std.json.Value.Null
+            let reply = "{\"jsonrpc\":\"2.0\",\"id\":${(id.get_view("id") ?? std.json.Value.Null).encode()},\"result\":{\"role\":\"assistant\",\"content\":{\"type\":\"text\",\"text\":\"hello\"},\"model\":\"m\"}}"
+            if (try mcp.parse(reply)) is .Ok(msg) { let _ = mcp.handle(mcp.conformance.server(), "s", 0, msg) }
+            std.tasks.Task.join_ok(move asker)
+        }
+        assert got == "hello"
+    }
+}
+
+test "event ids round-trip" {
+    assert mcp.event_id(7, 3) == "7-3"
+    assert mcp.parse_event_id("7-3") == .Some((7, 3))
+    assert mcp.parse_event_id("7") == .None
+    assert mcp.parse_event_id("a-1") == .None
+}
+
+test "host and origin parsing" {
+    assert mcp.host_of_authority("localhost:3000") == "localhost"
+    assert mcp.host_of_authority("LOCALHOST") == "localhost"
+    assert mcp.host_of_authority("[::1]:80") == "[::1]"
+    assert mcp.host_of_origin("http://evil.example.com") == "evil.example.com"
+    assert mcp.host_of_origin("https://127.0.0.1:8443/x") == "127.0.0.1"
+}

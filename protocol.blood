@@ -1,0 +1,191 @@
+/// MCP 2025-11-25 wire types: what servers list and what tool calls, resource reads and prompts
+/// return. Optional fields are left out of the JSON when empty.
+namespace mcp
+
+/// The protocol revision this library implements.
+pub const mcp.PROTOCOL_VERSION: str = "2025-11-25"
+
+/// Whether this server speaks revision `v`: 2025-11-25 and the earlier revisions it stays
+/// compatible with. `2025-03-26` is what Streamable HTTP assumes without a version header.
+pub fn mcp.supports_version(v: str) -> bool {
+    v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26"
+}
+
+/// A program's name and version, as `serverInfo` and `clientInfo` carry them.
+@derive(std.Json)
+pub struct mcp.Implementation {
+    pub name: str
+    pub version: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+}
+
+/// Who a message is from.
+@derive(std.Json, Copy, Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum mcp.Role {
+    User
+    Assistant
+}
+
+/// Hints about what a tool does. Clients may not trust them.
+@derive(std.Json)
+pub struct mcp.ToolAnnotations {
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(rename: "readOnlyHint", omit_empty: true) pub read_only: Option<bool> = .None
+    @std.Json(rename: "destructiveHint", omit_empty: true) pub destructive: Option<bool> = .None
+    @std.Json(rename: "idempotentHint", omit_empty: true) pub idempotent: Option<bool> = .None
+    @std.Json(rename: "openWorldHint", omit_empty: true) pub open_world: Option<bool> = .None
+}
+
+/// A tool as `tools/list` describes it. `input_schema` and `output_schema` hold JSON Schema
+/// documents as JSON text.
+@derive(std.Json)
+pub struct mcp.Tool {
+    pub name: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(rename: "inputSchema", raw: true) pub input_schema: str = "{\"type\":\"object\"}"
+    @std.Json(rename: "outputSchema", raw: true, omit_empty: true) pub output_schema: str = ""
+    @std.Json(omit_empty: true) pub annotations: Option<mcp.ToolAnnotations> = .None
+}
+
+/// The contents of a resource: `text`, or `blob` (base64) for binary data.
+@derive(std.Json)
+pub struct mcp.ResourceContents {
+    pub uri: str
+    @std.Json(rename: "mimeType", omit_empty: true) pub mime_type: Option<str> = .None
+    @std.Json(omit_empty: true) pub text: Option<str> = .None
+    @std.Json(omit_empty: true) pub blob: Option<str> = .None
+}
+
+/// One piece of a tool result or prompt message.
+@derive(std.Json)
+@std.Json(tag: "type")
+pub enum mcp.Content {
+    @std.Json(rename: "text") Text { text: str }
+    /// Base64 image data.
+    @std.Json(rename: "image") Image { data: str, @std.Json(rename: "mimeType") mime_type: str }
+    /// Base64 audio data.
+    @std.Json(rename: "audio") Audio { data: str, @std.Json(rename: "mimeType") mime_type: str }
+    /// A resource's contents, inline.
+    @std.Json(rename: "resource") Resource { resource: mcp.ResourceContents }
+    /// A link to a resource the client can read.
+    @std.Json(rename: "resource_link") ResourceLink {
+        uri: str,
+        name: str,
+        @std.Json(omit_empty: true) description: Option<str> = .None,
+        @std.Json(rename: "mimeType", omit_empty: true) mime_type: Option<str> = .None,
+    }
+}
+
+/// Text content.
+pub fn mcp.text(s: str) -> mcp.Content { .Text { text: s.clone() } }
+
+/// The result of `tools/call`. `structured` is JSON text for `structuredContent`, or `""`.
+@derive(std.Json)
+pub struct mcp.CallToolResult {
+    pub content: Vec<mcp.Content> = []
+    @std.Json(rename: "structuredContent", raw: true, omit_empty: true) pub structured: str = ""
+    @std.Json(rename: "isError", omit_empty: true) pub is_error: Option<bool> = .None
+}
+
+/// A tool result holding one text item.
+pub fn mcp.CallToolResult.text(s: str) -> mcp.CallToolResult {
+    mcp.CallToolResult { content: [mcp.text(s)] }
+}
+
+/// A resource as `resources/list` describes it.
+@derive(std.Json)
+pub struct mcp.Resource {
+    pub uri: str
+    pub name: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(rename: "mimeType", omit_empty: true) pub mime_type: Option<str> = .None
+    @std.Json(omit_empty: true) pub size: Option<u64> = .None
+}
+
+/// A family of resources named by an RFC 6570 URI template.
+@derive(std.Json)
+pub struct mcp.ResourceTemplate {
+    @std.Json(rename: "uriTemplate") pub uri_template: str
+    pub name: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(rename: "mimeType", omit_empty: true) pub mime_type: Option<str> = .None
+}
+
+@derive(std.Json)
+pub struct mcp.PromptArgument {
+    pub name: str
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub required: Option<bool> = .None
+}
+
+/// A prompt as `prompts/list` describes it.
+@derive(std.Json)
+pub struct mcp.Prompt {
+    pub name: str
+    @std.Json(omit_empty: true) pub title: Option<str> = .None
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    @std.Json(omit_empty: true) pub arguments: Vec<mcp.PromptArgument> = []
+}
+
+@derive(std.Json)
+pub struct mcp.PromptMessage {
+    pub role: mcp.Role
+    pub content: mcp.Content
+}
+
+/// The result of `prompts/get`.
+@derive(std.Json)
+pub struct mcp.GetPromptResult {
+    @std.Json(omit_empty: true) pub description: Option<str> = .None
+    pub messages: Vec<mcp.PromptMessage>
+}
+
+/// What `completion/complete` asks about.
+pub struct mcp.CompleteRequest {
+    /// `"ref/prompt"` or `"ref/resource"`.
+    pub ref_type: str
+    /// The prompt's name or the resource template's URI template.
+    pub ref_name: str
+    pub argument: str
+    pub value: str
+}
+
+/// The values `completion/complete` suggests.
+@derive(std.Json)
+pub struct mcp.Completion {
+    pub values: Vec<str> = []
+    @std.Json(omit_empty: true) pub total: Option<u64> = .None
+    @std.Json(rename: "hasMore", omit_empty: true) pub has_more: Option<bool> = .None
+}
+
+/// Log severities, least severe first.
+@derive(std.Json, Copy, Eq, std.Show)
+@std.Json(rename_all: "lowercase")
+pub enum mcp.LogLevel {
+    Debug
+    Info
+    Notice
+    Warning
+    Error
+    Critical
+    Alert
+    Emergency
+}
+
+/// `level`'s rank: `Debug` is 0, `Emergency` 7.
+pub fn mcp.LogLevel.rank(level: mcp.LogLevel) -> u64 {
+    match level {
+        .Debug => 0,
+        .Info => 1,
+        .Notice => 2,
+        .Warning => 3,
+        .Error => 4,
+        .Critical => 5,
+        .Alert => 6,
+        .Emergency => 7,
+    }
+}

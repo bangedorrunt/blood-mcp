@@ -1,0 +1,164 @@
+namespace mcp
+
+const INIT: str = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-11-25\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}}"
+const ACCEPT_BOTH: str = "Accept: application/json, text/event-stream\r\n"
+
+priv struct Exchanged {
+    status: u16
+    head: str
+    body: str
+}
+
+/// Sends `request` (a whole HTTP/1.1 request) on a new connection and reads until it closes.
+/// An I/O failure reads as status `0` with the error as the body.
+priv fn exchange(port: u16, request: str) -> Exchanged needs { std.sys.Net } {
+    try {
+        exchange_raw(port, request)?
+    } catch {
+        e => Exchanged { status: 0, head: "", body: std.text.show(e) },
+    }
+}
+
+priv fn exchange_raw(port: u16, request: str) -> Exchanged needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.send(fd, std.bytes.of_str(request).view_of())?
+    let out = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(fd, mut out, 65536)? > 0 {}
+    let text = std.text.from_utf8_lossy(out.view_of())
+    let split = (try text.find("\r\n\r\n")).ok() ?? text.len()
+    let head = text[0..split].clone()
+    let body = if split + 4 <= text.len() { text[split + 4..text.len()].clone() } else { "" }
+    let status = std.num.parse_u64(head[9..12]) ?? 0
+    Exchanged { status: status.to_u16(), head, body }
+}
+
+priv fn post(port: u16, headers: str, body: str) -> Exchanged needs { std.sys.Net } {
+    exchange(port, "POST /mcp HTTP/1.1\r\nHost: localhost:${port}\r\nContent-Type: application/json\r\n${headers}Content-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}")
+}
+
+/// The `Mcp-Session-Id` of an initialize response.
+priv fn session_of(e: Exchanged) -> str {
+    for line in e.head.lines() {
+        if line.lower().starts_with("mcp-session-id:") { return line[15..line.len()].trim() }
+    }
+    ""
+}
+
+/// Runs `body` against a server on a free port, then stops the server.
+priv fn with_server<R>(body: u16 -> R) -> R needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = mcp.listen_local(0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let server = fork { mcp.serve_http(mcp.conformance.server(), mcp.HttpConfig { workers: 4 }, listener) }
+        defer std.tasks.Task.cancel(move server)
+        body(port)
+    }
+}
+
+test "http: initialize answers JSON with a session id, and a notification gets 202" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (init, note) = with_server { port =>
+            let init = post(port, ACCEPT_BOTH, INIT)
+            let note = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${session_of(init)}\r\n", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+            (init, note)
+        }?
+        assert init.status == 200
+        assert init.head.contains("Content-Type: application/json")
+        assert session_of(init).len() == 32
+        assert init.body.contains("\"protocolVersion\":\"2025-11-25\"")
+        assert note.status == 202
+        assert note.body == ""
+    }
+}
+
+test "http: a tool call streams SSE with a priming event, then the response" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let call = with_server { port =>
+            let s = session_of(post(port, ACCEPT_BOTH, INIT))
+            post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"test_simple_text\"}}")
+        }?
+        assert call.status == 200
+        assert call.head.contains("Content-Type: text/event-stream")
+        assert call.body.starts_with("id: ")
+        assert call.body.contains("retry: 500\ndata: \n\n")
+        assert call.body.contains("data: {\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"This is a simple text response for testing.\"}]}}\n\n")
+    }
+}
+
+test "http: requests outside a session are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (missing, unknown) = with_server { port =>
+            let ping = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}"
+            (post(port, ACCEPT_BOTH, ping), post(port, "${ACCEPT_BOTH}Mcp-Session-Id: nope\r\n", ping))
+        }?
+        assert missing.status == 400
+        assert unknown.status == 404
+    }
+}
+
+test "http: Origin and Host from elsewhere are forbidden (DNS rebinding)" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (origin, host, local_origin) = with_server { port =>
+            let origin = post(port, "${ACCEPT_BOTH}Origin: http://evil.example.com\r\n", INIT)
+            let host = exchange(port, "POST /mcp HTTP/1.1\r\nHost: evil.example.com\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}")
+            let local_origin = post(port, "${ACCEPT_BOTH}Origin: http://localhost:${port}\r\n", INIT)
+            (origin, host, local_origin)
+        }?
+        assert origin.status == 403
+        assert host.status == 403
+        assert local_origin.status == 200
+    }
+}
+
+test "http: an unsupported MCP-Protocol-Version is a 400" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let r = with_server { port => post(port, "${ACCEPT_BOTH}MCP-Protocol-Version: 1999-01-01\r\n", INIT) }?
+        assert r.status == 400
+    }
+}
+
+test "http: a POST must accept both JSON and SSE, and send JSON" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (accept, media, bad_json) = with_server { port =>
+            let accept = post(port, "Accept: application/json\r\n", INIT)
+            let media = exchange(port, "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n${ACCEPT_BOTH}Content-Length: 2\r\nConnection: close\r\n\r\n{}")
+            let bad_json = post(port, ACCEPT_BOTH, "{")
+            (accept, media, bad_json)
+        }?
+        assert accept.status == 406
+        assert media.status == 415
+        assert bad_json.status == 400
+        assert bad_json.body.contains("\"code\":-32700")
+    }
+}
+
+test "http: DELETE ends a session, and other paths and methods are refused" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let (deleted, after, other_path, put) = with_server { port =>
+            let s = session_of(post(port, ACCEPT_BOTH, INIT))
+            let deleted = exchange(port, "DELETE /mcp HTTP/1.1\r\nHost: localhost\r\nMcp-Session-Id: ${s}\r\nConnection: close\r\n\r\n")
+            let after = post(port, "${ACCEPT_BOTH}Mcp-Session-Id: ${s}\r\n", "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}")
+            let other_path = exchange(port, "GET /other HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            let put = exchange(port, "PUT /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            (deleted, after, other_path, put)
+        }?
+        assert deleted.status == 200
+        assert after.status == 404
+        assert other_path.status == 404
+        assert put.status == 405
+    }
+}
+
+test "http: keep-alive serves several requests on one connection" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, mcp.Sessions.Memory, mcp.conformance.Fixtures } {
+        let text = with_server { port =>
+            let one = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\n\r\n${INIT}"
+            let two = "POST /mcp HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n${ACCEPT_BOTH}Content-Length: ${INIT.len()}\r\nConnection: close\r\n\r\n${INIT}"
+            exchange(port, "${one}${two}").body
+        }?
+        // The first response's body is followed by the second response.
+        assert text.contains("HTTP/1.1 200 OK")
+    }
+}

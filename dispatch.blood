@@ -1,0 +1,212 @@
+/// JSON-RPC handling independent of the transport: parse one message, answer it with the
+/// program's `mcp.Tools`, `mcp.Resources`, `mcp.Prompts` and `mcp.Completions` layers.
+namespace mcp
+
+/// The server's identity and the instructions it gives clients.
+pub struct mcp.Server {
+    pub info: mcp.Implementation
+    /// Sent in the `initialize` result when not empty.
+    pub instructions: str = ""
+}
+
+/// What kind of JSON-RPC message arrived.
+@derive(Copy, Eq, std.Show)
+pub enum mcp.Kind {
+    Request
+    Notification
+    /// The client answering a server-to-client request.
+    Response
+}
+
+/// One parsed JSON-RPC message.
+pub struct mcp.Incoming {
+    pub kind: mcp.Kind
+    /// The `id` as JSON text (`""` for a notification).
+    pub id: str
+    /// The method (`""` for a response).
+    pub method: str
+    /// `params`, or `Null`.
+    pub params: std.json.Value
+    /// The message as received.
+    pub text: str
+}
+
+/// Everything a server needs while it answers.
+pub bundle mcp.Features = { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Completions, mcp.Sessions }
+
+/// Parses one JSON-RPC message. Fails `PARSE_ERROR` for text that isn't JSON and
+/// `INVALID_REQUEST` for JSON that isn't a JSON-RPC 2.0 message. Batches aren't part of MCP
+/// since 2025-06-18 and are refused.
+pub fn mcp.parse(text: str) -> mcp.Incoming fails { mcp.RpcError } {
+    let v = std.json.Value.parse(text) catch {
+        e => fail mcp.RpcError { code: mcp.PARSE_ERROR, message: "parse error: ${e.format()}" },
+    }
+    if !v.is_object() { fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "a message must be a JSON object" } }
+    let version = (v.get_view("jsonrpc") ?? std.json.Value.Null).as_str() ?? ""
+    if version != "2.0" { fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "jsonrpc must be \"2.0\"" } }
+    let id = match v.get_view("id") {
+        .Some(x) => {
+            if !(x.is_str() || x.is_number()) { fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "id must be a string or a number" } }
+            x.encode()
+        },
+        .None => "",
+    }
+    let params = v.get("params") ?? std.json.Value.Null
+    if v.get_view("method") is .Some(m) {
+        let .Some(method) = m.as_str() else { fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "method must be a string" } }
+        if !(params.is_null() || params.is_object()) { fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "params must be an object" } }
+        let kind = if id.is_empty() { mcp.Kind.Notification } else { mcp.Kind.Request }
+        return mcp.Incoming { kind, id, method, params, text: text.clone() }
+    }
+    if !id.is_empty() && (v.get_view("result").is_some() || v.get_view("error").is_some()) {
+        return mcp.Incoming { kind: .Response, id, method: "", params, text: text.clone() }
+    }
+    fail mcp.RpcError { code: mcp.INVALID_REQUEST, message: "not a request, notification or response" }
+}
+
+/// A success response to request `id` (JSON text) carrying `result` (JSON text).
+pub fn mcp.result_response(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"result\":${result}}"
+}
+
+/// An error response to request `id` (JSON text; `"null"` when unknown).
+pub fn mcp.error_response(id: str, e: mcp.RpcError) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id},\"error\":{\"code\":${e.code},\"message\":${std.json.encode(e.message)}}}"
+}
+
+/// Answers `msg` for `session`, sending any messages the handler makes on `stream`. Returns the
+/// response as JSON text, or `""` when `msg` needs none (a notification or a response).
+pub fn mcp.handle(server: mcp.Server, session: str, stream: u64, msg: mcp.Incoming) -> str needs { mcp.Features } {
+    match msg.kind {
+        .Response => {
+            mcp.Sessions.deliver(session, msg.id, msg.text)
+            ""
+        },
+        .Notification => {
+            mcp.notified(session, msg.method, msg.params)
+            ""
+        },
+        .Request => {
+            let ctx = mcp.Ctx { session: session.clone(), stream, request_id: msg.id.clone(), progress_token: mcp.progress_token(msg.params) }
+            let result = try mcp.answer(server, ctx, msg.method, msg.params)
+            match result {
+                .Ok(text) => mcp.result_response(msg.id, text),
+                .Err(e) => mcp.error_response(msg.id, e),
+            }
+        },
+    }
+}
+
+/// The capabilities this server advertises, from what its layers offer.
+pub fn mcp.capabilities() -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts } {
+    let parts: Vec<str> = ["\"logging\":{}"]
+    let has_prompts = mcp.Prompts.list().len() > 0
+    let has_resources = mcp.Resources.list().len() > 0 || mcp.Resources.templates().len() > 0
+    if has_prompts || has_resources { parts.push("\"completions\":{}") }
+    if has_prompts { parts.push("\"prompts\":{\"listChanged\":false}") }
+    if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":false}") }
+    if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{\"listChanged\":false}") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn mcp.notified(session: str, method: str, _params: std.json.Value) {
+    // `notifications/initialized` needs no action, and cancellation isn't supported yet:
+    // a cancelled request runs to the end and its response is dropped by the client.
+    let _ = session
+    let _ = method
+}
+
+priv fn mcp.progress_token(params: std.json.Value) -> str {
+    let meta = params.get_view("_meta") ?? return ""
+    match meta.get_view("progressToken") {
+        .Some(t) => t.encode(),
+        .None => "",
+    }
+}
+
+priv fn mcp.str_param(params: std.json.Value, key: str) -> Option<str> {
+    let v = params.get_view(key) ?? return .None
+    v.as_str()
+}
+
+priv fn mcp.required_str(params: std.json.Value, key: str) -> str fails { mcp.RpcError } {
+    mcp.str_param(params, key) ?? fail mcp.RpcError.invalid_params("missing string param \"${key}\"")
+}
+
+priv fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.json.Value) -> str needs { mcp.Features } fails { mcp.RpcError } {
+    match method {
+        "initialize" => mcp.initialize(server, ctx, params)?,
+        "ping" => "{}",
+        "tools/list" => "{\"tools\":${std.json.encode(mcp.Tools.list())}}",
+        "tools/call" => {
+            let name = mcp.required_str(params, "name")?
+            let args = params.get("arguments") ?? std.json.Value.Null
+            if !(args.is_null() || args.is_object()) { fail mcp.RpcError.invalid_params("arguments must be an object") }
+            let result = mcp.Tools.call(ctx, name, args) catch {
+                // The tool ran and failed: the model sees the message.
+                mcp.ToolError { message } => mcp.CallToolResult { content: [mcp.text(message)], is_error: .Some(true) },
+                _ => ?,
+            }
+            std.json.encode(result)
+        },
+        "resources/list" => "{\"resources\":${std.json.encode(mcp.Resources.list())}}",
+        "resources/templates/list" => "{\"resourceTemplates\":${std.json.encode(mcp.Resources.templates())}}",
+        "resources/read" => {
+            let uri = mcp.required_str(params, "uri")?
+            "{\"contents\":${std.json.encode(mcp.Resources.read(ctx, uri)?)}}"
+        },
+        "resources/subscribe" => {
+            mcp.Sessions.subscribe(ctx.session, mcp.required_str(params, "uri")?)
+            "{}"
+        },
+        "resources/unsubscribe" => {
+            mcp.Sessions.unsubscribe(ctx.session, mcp.required_str(params, "uri")?)
+            "{}"
+        },
+        "prompts/list" => "{\"prompts\":${std.json.encode(mcp.Prompts.list())}}",
+        "prompts/get" => {
+            let name = mcp.required_str(params, "name")?
+            let args: Map<str, str> = Map.new()
+            if params.get_view("arguments") is .Some(a) {
+                if a.is_object() {
+                    let decoded = std.json.decode<Map<str, str>>(a.encode()) catch {
+                        std.json.Bad { .. } => fail mcp.RpcError.invalid_params("prompt arguments must be strings"),
+                    }
+                    args = decoded
+                }
+            }
+            std.json.encode(mcp.Prompts.get(ctx, name, args)?)
+        },
+        "completion/complete" => {
+            let r = params.get_view("ref") ?? fail mcp.RpcError.invalid_params("missing ref")
+            let a = params.get_view("argument") ?? fail mcp.RpcError.invalid_params("missing argument")
+            let ref_type = mcp.required_str(r, "type")?
+            let ref_name = if ref_type == "ref/resource" { mcp.required_str(r, "uri")? } else { mcp.required_str(r, "name")? }
+            let req = mcp.CompleteRequest { ref_type, ref_name, argument: mcp.required_str(a, "name")?, value: mcp.str_param(a, "value") ?? "" }
+            "{\"completion\":${std.json.encode(mcp.Completions.complete(req)?)}}"
+        },
+        "logging/setLevel" => {
+            let level_text = mcp.required_str(params, "level")?
+            let level = std.json.decode<mcp.LogLevel>(std.json.encode(level_text)) catch {
+                std.json.Bad { .. } => fail mcp.RpcError.invalid_params("unknown log level ${level_text}"),
+            }
+            mcp.Sessions.set_log_level(ctx.session, level)
+            "{}"
+        },
+        _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "method not found: ${method}" },
+    }
+}
+
+priv fn mcp.initialize(server: mcp.Server, ctx: mcp.Ctx, params: std.json.Value) -> str needs { mcp.Features } fails { mcp.RpcError } {
+    let asked = mcp.required_str(params, "protocolVersion")?
+    let version = if mcp.supports_version(asked) { asked } else { mcp.PROTOCOL_VERSION }
+    let caps = match params.get_view("capabilities") {
+        .Some(c) => c.encode(),
+        .None => "{}",
+    }
+    mcp.Sessions.set_client(ctx.session, version, caps)
+    let out = "{\"protocolVersion\":${std.json.encode(version)},\"capabilities\":${mcp.capabilities()},\"serverInfo\":${std.json.encode(server.info)}"
+    if !server.instructions.is_empty() { out.push(",\"instructions\":${std.json.encode(server.instructions)}") }
+    out.push("}")
+    out
+}
