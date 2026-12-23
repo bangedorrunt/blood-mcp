@@ -198,3 +198,85 @@ priv fn mcp.same_principal(stored: str, current: str) -> bool {
     let b = (try std.json.decode<mcp.Principal>(current)).ok() ?? return false
     a.subject == b.subject && a.client_id == b.client_id
 }
+
+/// Where and how to introspect tokens (RFC 7662).
+pub struct mcp.IntrospectionConfig {
+    /// The authorization server's `introspection_endpoint`. Must be `https://` unless
+    /// `allow_http`.
+    pub endpoint: str
+    /// This resource server's credentials at the authorization server (`client_secret_basic`).
+    pub client_id: str
+    pub client_secret: str
+    pub timeout_ms: u64 = 10_000
+    /// For tests and local authorization servers only.
+    pub allow_http: bool = false
+    pub allow_private: bool = false
+}
+
+/// Asks the authorization server about each token (RFC 7662): a token is accepted only when
+/// the answer says `"active": true` and its `exp`, when given, hasn't passed. Its `sub`,
+/// `client_id`, `scope`, `aud`, `iss` and `exp` become the principal. Every request costs a
+/// round trip to the authorization server; nothing is cached.
+pub layer mcp.TokenVerifier.Introspection(config: mcp.IntrospectionConfig): mcp.TokenVerifier needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.sys.Dns } {
+    fn verify(token: str) -> mcp.Principal fails { mcp.AuthError } {
+        // TLS and name lookup are provided here: they can't be shared across workers.
+        let answer = provide { http.tls.Live, http.DnsLookup } { try mcp.introspect(config, token) }
+        let v = answer?
+        mcp.introspected_principal(v, std.sys.Clock.wall().ns / 1_000_000_000)?
+    }
+}
+
+/// POSTs `token` to the introspection endpoint: the answer, as JSON.
+pub fn mcp.introspect(config: mcp.IntrospectionConfig, token: str) -> std.json.Value needs { http.Tls, http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { mcp.AuthError } {
+    if !config.endpoint.starts_with("https://") && !(config.allow_http && config.endpoint.starts_with("http://")) {
+        fail mcp.AuthError.Unavailable { detail: "the introspection endpoint must be https://" }
+    }
+    let t = config.timeout_ms
+    let form = "token=${mcp.form_encode(token)}&token_type_hint=access_token"
+    let basic = std.enc.base64_str(std.bytes.of_str("${mcp.form_encode(config.client_id)}:${mcp.form_encode(config.client_secret)}"), .Standard)
+    let req = http.ClientRequest.post(config.endpoint).with_text_body(form).with_timeout(http.ClientTimeout { connect_ms: t, headers_ms: t, total_ms: t, idle_ms: t })
+    for (n, v) in [("Content-Type", "application/x-www-form-urlencoded"), ("Accept", "application/json"), ("Authorization", "Basic ${basic}")] {
+        req = (try req.clone().with_header(n, v)).ok() ?? req
+    }
+    let stream_config = http.StreamConfig { allow_http: config.allow_http, allow_private_ips: config.allow_private, max_body_bytes: .Some(65_536) }
+    let got = try {
+        let s = http.HttpStream.open(req, stream_config)?
+        defer http.HttpStream.close(move s)
+        let body = s.read_all_bytes()?
+        (s.status(), std.text.from_utf8_lossy(body.view_of()))
+    }
+    let (status, text) = match got {
+        .Ok(r) => r,
+        .Err(e) => fail mcp.AuthError.Unavailable { detail: "introspection failed: ${std.text.show(e)}" },
+    }
+    if status != 200 { fail mcp.AuthError.Unavailable { detail: "the introspection endpoint answered ${status}" } }
+    let v = std.json.Value.parse(text) ?? fail mcp.AuthError.Unavailable { detail: "the introspection answer isn't JSON" }
+    if !v.is_object() { fail mcp.AuthError.Unavailable { detail: "the introspection answer isn't a JSON object" } }
+    v
+}
+
+/// The principal an introspection answer describes at Unix time `now`, or why the token is
+/// refused. `active` must be the JSON `true`; anything else is inactive (RFC 7662 §2.2).
+pub fn mcp.introspected_principal(v: std.json.Value, now: i64) -> mcp.Principal fails { mcp.AuthError } {
+    if (v.get_view("active") ?? std.json.Value.Null).as_bool() != .Some(true) { fail mcp.AuthError.Invalid { detail: "the token isn't active" } }
+    let exp = (v.get_view("exp") ?? std.json.Value.Null).as_i64() ?? 0
+    if exp > 0 && exp <= now { fail mcp.AuthError.Expired }
+    let audience: Vec<str> = []
+    match v.get_view("aud") {
+        .Some(a) => {
+            if a.as_str() is .Some(s) { audience.push(s) }
+            for i in 0..a.len() {
+                if (a.at_view(i) ?? std.json.Value.Null).as_str() is .Some(s) { audience.push(s) }
+            }
+        },
+        .None => (),
+    }
+    mcp.Principal {
+        subject: (v.get_view("sub") ?? std.json.Value.Null).as_str() ?? "",
+        client_id: (v.get_view("client_id") ?? std.json.Value.Null).as_str() ?? "",
+        scopes: ((v.get_view("scope") ?? std.json.Value.Null).as_str() ?? "").split(" ").filter { s => !s.is_empty() },
+        audience,
+        issuer: (v.get_view("iss") ?? std.json.Value.Null).as_str() ?? "",
+        expires_at: exp,
+    }
+}

@@ -112,3 +112,82 @@ test "auth: a good token reaches the handler, and a session stays with its princ
         assert modern.body.contains("\"text\":\"bob mcp:read\"")
     }
 }
+
+test "auth: an introspection answer becomes a principal only when active" {
+    let now: i64 = 1_000_000
+    let good = std.json.Value.parse("{\"active\":true,\"sub\":\"ada\",\"client_id\":\"c1\",\"scope\":\"mcp:read  mcp:write\",\"aud\":[\"http://localhost/mcp\"],\"iss\":\"https://as\",\"exp\":1000100}")?
+    let p = mcp.introspected_principal(good, now)?
+    assert p.subject == "ada" && p.client_id == "c1" && p.issuer == "https://as" && p.expires_at == 1000100
+    assert p.scopes == ["mcp:read", "mcp:write"]
+    assert p.audience == ["http://localhost/mcp"]
+    let single = mcp.introspected_principal(std.json.Value.parse("{\"active\":true,\"aud\":\"http://localhost/mcp\"}")?, now)?
+    assert single.audience == ["http://localhost/mcp"]
+    for refused in ["{\"active\":false}", "{\"active\":\"true\"}", "{\"active\":1}", "{\"sub\":\"ada\"}"] {
+        assert (try mcp.introspected_principal(std.json.Value.parse(refused)?, now)) is .Err(mcp.AuthError.Invalid { .. })
+    }
+    assert (try mcp.introspected_principal(std.json.Value.parse("{\"active\":true,\"exp\":1000000}")?, now)) is .Err(mcp.AuthError.Expired)
+}
+
+/// A fake introspection endpoint: answers `active` for the token `good` when the request
+/// carries the resource server's credentials (`rs:secret`), until cancelled.
+priv fn serve_introspection(listener: std.os.Fd) needs { std.sys.Net, std.sys.Clock } {
+    loop {
+        if std.tasks.scope_cancelled() { return }
+        let r = try std.sys.Net.accept_nonblocking(listener)
+        match move r {
+            .Ok(conn) => {
+                let buf = std.bytes.Bytes.new()
+                let _ = try std.sys.Net.recv_upto(conn, mut buf, 65536)
+                let req = std.text.from_utf8_lossy(buf.view_of())
+                let authed = req.contains("Authorization: Basic ${std.enc.base64_str(std.bytes.of_str("rs:secret"), .Standard)}")
+                let body = if !authed {
+                    "{\"error\":\"invalid_client\"}"
+                } else if req.contains("token=good&") {
+                    "{\"active\":true,\"sub\":\"ada\",\"scope\":\"mcp:read\",\"aud\":\"http://localhost/mcp\"}"
+                } else {
+                    "{\"active\":false}"
+                }
+                let status: u16 = if authed { 200 } else { 401 }
+                let reply = "HTTP/1.1 ${status} X\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n${body}"
+                let _ = try std.sys.Net.send(conn, std.bytes.of_str(reply).view_of())
+                std.sys.Net.close_quiet(move conn)
+            },
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5)),
+        }
+    }
+}
+
+test "auth: an introspecting server accepts active tokens and refuses the rest" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let as_listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move as_listener)
+        std.sys.Net.set_nonblocking(as_listener, true)?
+        let as_port = std.sys.Net.local_port(as_listener)?
+        let endpoint = "http://127.0.0.1:${as_port}/introspect"
+        let good_config = mcp.IntrospectionConfig { endpoint: endpoint.clone(), client_id: "rs", client_secret: "secret", allow_http: true, allow_private: true }
+        let wrong_config = mcp.IntrospectionConfig { client_secret: "wrong", ..good_config.clone() }
+        let results = scope {
+            let as_server = fork { serve_introspection(as_listener) }
+            defer std.tasks.Task.cancel(move as_server)
+            let call = "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"whoami\"}}"
+            let ok = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(good_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+                try with_auth_server { port =>
+                    let init = post(port, bearer("good"), INIT)
+                    let session = "Mcp-Session-Id: ${session_of(init)}\r\n"
+                    (init.status, post(port, "${bearer("good")}${session}", call), post(port, bearer("stale"), INIT).status)
+                }
+            }
+            let refused = provide { mcp.Sessions.Memory, mcp.TokenVerifier.Introspection(wrong_config), WhoTools, mcp.Resources.None, mcp.Prompts.None, mcp.Completions.None } {
+                try with_auth_server { port => post(port, bearer("good"), INIT).status }
+            }
+            (ok, refused)
+        }
+        let (ok, refused) = results
+        let (init_status, call, stale_status) = ok?
+        assert init_status == 200
+        assert call.body.contains("\"text\":\"ada mcp:read\"")
+        assert stale_status == 401
+        // The authorization server refused the resource server's own credentials.
+        assert refused? == 503
+    }
+}

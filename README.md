@@ -380,8 +380,14 @@ field.
 ### On the server
 
 `mcp.serve_http_auth(server, config, auth, listener)` serves like `serve_http`, but every
-request needs a bearer token. Provide an `mcp.TokenVerifier`; `mcp.TokenVerifier.Static`
-accepts a fixed list of tokens, each with its `mcp.Principal`.
+request needs a bearer token. Provide an `mcp.TokenVerifier`:
+
+- `mcp.TokenVerifier.Introspection(config)` asks the authorization server about each token
+  (RFC 7662), authenticating with `config.client_id` and `client_secret`. A token is accepted
+  only when the answer's `active` is `true` and its `exp` hasn't passed. Each request costs a
+  round trip; nothing is cached.
+- `mcp.TokenVerifier.Static(tokens)` accepts a fixed list of tokens, each with its
+  `mcp.Principal`.
 
 ```blood
 let auth = mcp.AuthConfig {
@@ -516,7 +522,8 @@ write to standard output; log to standard error.
 ## Not yet
 
 - In authorization: a browser for interactive consent (the client takes the code from the
-  authorization server's redirect), token verifiers for JWTs and introspection on the server,
+  authorization server's redirect), a JWT token verifier on the server (coming with
+  blood-jwt),
   and the kit's extension scenarios for JWT client authentication, DPoP, enterprise-managed
   authorization and workload identity.
 - The Events extension.
