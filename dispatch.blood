@@ -30,6 +30,9 @@ pub struct mcp.Server {
     /// SEP-3415 for every client, or the workarounds the known clients need (see
     /// `mcp.EventsCompatibility`).
     pub events_compatibility: mcp.EventsCompatibility = .Spec
+    /// Advertise only the capabilities the server actually offers: `resources` and `tools`,
+    /// without `logging`, `completions`, or resource subscriptions.
+    pub minimal_capabilities: bool = false
 }
 
 /// What kind of JSON-RPC message arrived.
@@ -135,9 +138,15 @@ pub fn mcp.capabilities(server: mcp.Server) -> str needs { mcp.Tools, mcp.Resour
 /// dialect on 2025 sessions, with `events_compatibility = .KnownClients`).
 pub fn mcp.capabilities_for(server: mcp.Server, client: mcp.EventsClient) -> str needs { mcp.Tools, mcp.Resources, mcp.Prompts, mcp.Events } {
     let lc = if server.list_changed { "true" } else { "false" }
-    let parts: Vec<str> = ["\"logging\":{}"]
     let has_prompts = mcp.Prompts.list().len() > 0
     let has_resources = mcp.Resources.list().len() > 0 || mcp.Resources.templates().len() > 0 || !server.skills.is_empty()
+    if server.minimal_capabilities {
+        let parts: Vec<str> = []
+        if has_resources { parts.push("\"resources\":{}") }
+        if mcp.Tools.list().len() > 0 { parts.push("\"tools\":{}") }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    let parts: Vec<str> = ["\"logging\":{}"]
     if has_prompts || has_resources { parts.push("\"completions\":{}") }
     if has_prompts { parts.push("\"prompts\":{\"listChanged\":${lc}}") }
     if has_resources { parts.push("\"resources\":{\"subscribe\":true,\"listChanged\":${lc}}") }
