@@ -20,6 +20,12 @@ pub struct mcp.HttpConfig {
     pub max_body: u64 = 4_194_304
     /// The `retry` (ms) the server asks a client to wait before reconnecting to a stream.
     pub retry_ms: u64 = 500
+    /// Answer every POST with `application/json` instead of an SSE stream.
+    pub json_response: bool = false
+    /// Keep a session per client (`Mcp-Session-Id`). Off serves stateless requests.
+    pub legacy_session_mode: bool = true
+    /// Require per-request `_meta` protocol metadata on stateless requests.
+    pub stateless_protocol_metadata_required: bool = true
 }
 
 /// A listener on `127.0.0.1:port`; port `0` picks a free one (see `std.sys.Net.local_port`).
@@ -309,6 +315,10 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp
         mcp.write_rpc_error(fd, 403, mcp.RpcError { code: mcp.FORBIDDEN, message: "the session belongs to another principal" }, "")
         return req.keep_alive
     }
+    if !config.legacy_session_mode && (req.method is .Get || req.method is .Delete) {
+        mcp.write_plain(fd, 405, "method not allowed", "Allow: POST\r\n")
+        return req.keep_alive
+    }
     match req.method {
         .Post => mcp.respond_post(server, config, fd, req, principal),
         .Get => {
@@ -333,7 +343,12 @@ priv fn mcp.respond(server: mcp.Server, config: mcp.HttpConfig, auth: Option<mcp
 }
 
 priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, req: HttpRequest, principal: str) -> bool needs { mcp.Features, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
-    if !(req.accept.contains("application/json") && req.accept.contains("text/event-stream")) && !req.accept.contains("*/*") {
+    let accept_ok = if config.json_response {
+        req.accept.is_empty() || req.accept.contains("application/json") || req.accept.contains("*/*")
+    } else {
+        (req.accept.contains("application/json") && req.accept.contains("text/event-stream")) || req.accept.contains("*/*")
+    }
+    if !accept_ok {
         mcp.write_rpc_error(fd, 406, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "Accept must list application/json and text/event-stream" }, "")
         return req.keep_alive
     }
@@ -352,6 +367,25 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
     }
     if !req.protocol.is_empty() && !mcp.supports_version(req.protocol) {
         mcp.write_rpc_error(fd, 400, mcp.RpcError { code: mcp.INVALID_REQUEST, message: "unsupported MCP-Protocol-Version: ${req.protocol}" }, "")
+        return req.keep_alive
+    }
+    if !config.legacy_session_mode {
+        let session = "stateless".clone()
+        if !mcp.Sessions.exists(session.clone()) { mcp.Sessions.open(session.clone()) }
+        if !principal.is_empty() { mcp.Sessions.set_principal(session.clone(), 0, principal) }
+        if msg.kind is .Request && msg.method == "initialize" {
+            mcp.Sessions.set_agent(session.clone(), "", mcp.header_of(req, "user-agent") ?? "")
+            let reply = mcp.handle(server, session, 0, msg)
+            mcp.write_response(fd, 200, "application/json", reply, "")
+            return req.keep_alive
+        }
+        if !(msg.kind is .Request) {
+            let _ = mcp.handle(server, session, 0, msg)
+            mcp.write_response(fd, 202, "", "", "")
+            return req.keep_alive
+        }
+        let reply = mcp.handle(server, session, 0, msg)
+        mcp.write_response(fd, 200, "application/json", reply, "")
         return req.keep_alive
     }
     if msg.kind is .Request && msg.method == "initialize" {
@@ -376,7 +410,7 @@ priv fn mcp.respond_post(server: mcp.Server, config: mcp.HttpConfig, fd: i32, re
         mcp.write_response(fd, 202, "", "", "")
         return req.keep_alive
     }
-    if !mcp.streams_messages(msg.method) {
+    if config.json_response || !mcp.streams_messages(msg.method) {
         let reply = mcp.handle(server, req.session, 0, msg)
         mcp.write_response(fd, 200, "application/json", reply, "")
         return req.keep_alive
