@@ -257,7 +257,7 @@ pub fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.jso
         },
         "events/list" | "events/subscribe" | "events/unsubscribe" => {
             // The 2025 revision has no Events, except for ChatGPT's dialect.
-            if !mcp.session_chatgpt(server, ctx) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "method not found: ${method}" } }
+            if !mcp.session_chatgpt(server, ctx) { fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: method.clone() } }
             match method {
                 "events/list" => events_list(mcp.Webhooks.enabled(), true),
                 "events/subscribe" => mcp.Webhooks.subscribe(params, mcp.session_caller(server, ctx))?,
@@ -267,7 +267,7 @@ pub fn mcp.answer(server: mcp.Server, ctx: mcp.Ctx, method: str, params: std.jso
                 },
             }
         },
-        _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: "method not found: ${method}" },
+        _ => fail mcp.RpcError { code: mcp.METHOD_NOT_FOUND, message: method.clone() },
     }
 }
 
