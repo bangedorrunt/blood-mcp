@@ -222,5 +222,18 @@ test "http: other paths go to the program's routes, and the MCP endpoint can be 
         assert root.body.contains("\"protocolVersion\":\"2025-11-25\"")
         assert host_allowed(mcp.HttpConfig { allowed_hosts: ["*"] }, "rss2mcp.example.dev")
         assert !host_allowed(mcp.HttpConfig { allowed_hosts: ["a.example"] }, "b.example")
+        let scoped = mcp.HttpConfig { allowed_hosts: ["example.com:8443"] }
+        assert mcp.authority_allowed(scoped.clone(), "example.com:8443")
+        assert !mcp.authority_allowed(scoped.clone(), "example.com")
+        assert !mcp.authority_allowed(scoped.clone(), "example.com:443")
+        let open = mcp.HttpConfig { allowed_hosts: ["example.com"] }
+        assert mcp.authority_allowed(open.clone(), "example.com")
+        assert mcp.authority_allowed(open.clone(), "example.com:8443")
+        let v6 = mcp.HttpConfig { allowed_hosts: ["::1", "[::1]:8443"] }
+        assert mcp.authority_allowed(v6.clone(), "[::1]:8443")
+        assert mcp.authority_allowed(v6.clone(), "[::1]")
+        assert mcp.authority_allowed(v6.clone(), "[::1]:9000")
+        assert !mcp.authority_allowed(mcp.HttpConfig { allowed_hosts: ["[::1]:8443"] }, "[::1]:9000")
+        assert mcp.authority_allowed(mcp.HttpConfig { allowed_hosts: ["[2001:DB8::1]"] }, "[2001:db8::1]:443")
     }
 }
